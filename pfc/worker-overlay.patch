@@ -1,0 +1,705 @@
+diff --git a/shared/meal-photos-control.mjs b/shared/meal-photos-control.mjs
+index 607f44d..d948d1a 100644
+--- a/shared/meal-photos-control.mjs
++++ b/shared/meal-photos-control.mjs
+@@ -23,7 +23,7 @@ async function parse(request, env, now) {
+       const text = await request.text();
+       if (text.length > 2048) return failure(413, 'request_too_large');
+       body = JSON.parse(text || '{}');
+-      if (!body || typeof body !== 'object' || Array.isArray(body)) return failure(400, 'invalid_request');
++      if (!body || typeof body !== 'object' || Array.isArray(body) || Object.hasOwn(body, "target_date")) return failure(400, 'invalid_request');
+     }
+     for (const key of ['date', 'execution_date']) {
+       if (Object.hasOwn(body, key) && !validDate(body[key])) return failure(400, 'invalid_execution_date');
+diff --git a/tests/meal_pfc_worker.test.mjs b/tests/meal_pfc_worker.test.mjs
+new file mode 100644
+index 0000000..7e8d968
+--- /dev/null
++++ b/tests/meal_pfc_worker.test.mjs
+@@ -0,0 +1,137 @@
++import assert from 'node:assert/strict';
++import test from 'node:test';
++import { handleLegacyRoute } from '../workers/src/legacy.ts';
++import { executionDay, mealWindow } from '../workers/src/services/meal_policy.ts';
++import { upsertHealthDailyPage } from '../workers/src/services/legacy_health_daily_service.ts';
++import { stripJpegMetadata } from '../workers/src/services/private_meal_photo.ts';
++
++const live = {
++  PFC_MODE: 'LIVE', PFC_CUTOVER_DATE: '2028-01-01',
++  NOTION_TOKEN: 'synthetic', HEALTH_API_KEY: 'synthetic', DAILY_LOG_DB_ID: 'daily', HEALTH_DB_ID: 'health',
++  DROPBOX_CLIENT_ID: 'synthetic', DROPBOX_CLIENT_SECRET: 'synthetic', DROPBOX_ACCESS_TOKEN: 'synthetic',
++  DROPBOX_REFRESH_TOKEN: 'synthetic', MEAL_PHOTOS_FOLDER_PATH: '/2028_meal',
++};
++const run = (body, env = live) => handleLegacyRoute(new Request('https://test.invalid/api/daily-log/meal-photos/run', {
++  method: 'POST', headers: { Authorization: 'Bearer synthetic', 'Content-Type': 'application/json' },
++  body: JSON.stringify(body),
++}), env);
++
++test('execution_date and date mean the same execution day, not the meal date', async () => {
++  const date = '2028-03-01';
++  assert.equal(executionDay({}), undefined);
++  for (const input of [{ date }, { execution_date: date }, { date, execution_date: date }]) {
++    const result = mealWindow(executionDay(input));
++    assert.equal(result.targetDate, '2028-02-29');
++    assert.equal(result.windowStartJst.toISOString(), '2028-02-28T20:00:00.000Z');
++    assert.equal(result.windowEndJst.toISOString(), '2028-02-29T20:00:00.000Z');
++  }
++  for (const body of [null, [], { date: null }, { date, target_date: date }, { date: '' },
++    { date: '2027-02-29' }, { execution_date: '2028-04-31' }, { execution_date: 123 },
++    { date, execution_date: '2028-03-02' }]) {
++    assert.equal((await run(body)).status, 400);
++  }
++});
++
++test('LIVE legacy writes keep other measurements, skip nutrition-only payloads and never fall back to Daily Log', async () => {
++  const writes = [];
++  const stub = async (url, options) => {
++    writes.push([url, JSON.parse(options.body)]);
++    return { ok: true, json: { results: [{ id: 'synthetic' }] } };
++  };
++  const payload = { date: '2028-01-01', protein: 0, kcal: 120, carb: 8, fat: 1, source: 'test' };
++  assert.equal((await upsertHealthDailyPage(live, payload, stub)).action, 'ignored');
++  const mixed = { ...payload, weight: 65, sleep_duration_min: 450 };
++  for (const env of [{ ...live, HEALTH_DB_ID: undefined }, { ...live, PFC_CUTOVER_DATE: undefined },
++    { ...live, HEALTH_DB_ID: 'daily' }, { ...live, PFC_MODE: 'lvie' }]) assert.equal((await upsertHealthDailyPage(env, mixed, stub)).ok, false);
++  assert.equal(writes.length, 0);
++  const duplicate = await upsertHealthDailyPage(live, mixed, async (_, opts) => {
++    assert.equal(JSON.parse(opts.body).page_size, 2);
++    return { ok: true, json: { results: [{ id: 'a' }, { id: 'b' }] } };
++  });
++  assert.equal(duplicate.status, 409);
++  assert.equal((await upsertHealthDailyPage(live, mixed, stub)).action, 'updated');
++  assert.match(writes[0][0], /\/health\/query$/);
++  assert.deepEqual(writes[1][1].properties, {
++    Weight: { number: 65 }, 'Sleep Duration Min': { number: 450 }, Source: { select: { name: 'test' } },
++  });
++  for (const env of [{ ...live, PFC_MODE: 'OFF' }, { ...live, PFC_MODE: 'SHADOW' },
++    { ...live, PFC_CUTOVER_DATE: '2028-01-02' }]) {
++    assert.equal((await upsertHealthDailyPage(env, mixed, stub)).action, 'updated');
++    assert.equal(writes.at(-1)[1].properties.Kcal.number, 120);
++    assert.equal(writes.at(-1)[1].properties.Protein.number, 0);
++  }
++});
++
++// Synthetic JPEG markers, including APP1, comment, entropy byte-stuffing and EOI.
++const sample = new Uint8Array([255,216,255,225,0,5,71,80,83,255,254,0,3,65,255,218,0,2,10,255,0,11,255,217]);
++const clean = new Uint8Array([255,216,255,218,0,2,10,255,0,11,255,217]);
++
++test('metadata stripped, malformed previews refused', () => {
++  assert.deepEqual(stripJpegMetadata(sample), clean);
++  assert.throws(() => stripJpegMetadata(sample.slice(0, -2)));
++  assert.throws(() => stripJpegMetadata(new Uint8Array([255,216,255,225,255,255])));
++});
++
++test('LIVE attaches one private preview, deduplicates after readback, and never creates a shared link', async t => {
++  const calls = [], paths = [], events = [];
++  let files = [], mode = 'ok', marked = 0;
++  const upload = '12345678-1234-1234-1234-123456789abc';
++  const file = { '.tag': 'file', id: 'id:fixture', rev: 'v1', name: 'sensitive.jpg' };
++  const props = { '名前': { type: 'title' }, Date: { type: 'date' }, 'Target Date': { type: 'date' },
++    'Meal Photos': { type: 'files' } };
++  t.mock.method(console, 'log', (...args) => events.push(args));
++  t.mock.method(globalThis, 'fetch', async (url, options) => {
++    const path = new URL(url).pathname;
++    calls.push(path);
++    if (path === '/v1/databases/daily') return Response.json({ properties: props });
++    if (path === '/v1/databases/daily/query') return Response.json({ results: [{ id: 'p' }] });
++    if (path === '/v1/pages/p' && options.method === 'GET') {
++      return Response.json({ properties: { 'Meal Photos': { type: 'files', files } } });
++    }
++    if (path === '/2/files/list_folder') {
++      const folder = JSON.parse(options.body).path;
++      paths.push(folder);
++      return Response.json({ entries: folder === '/2028_meal' ? [
++        { ...file, server_modified: '2028-12-31T19:59:59Z' },
++        { ...file, id: 'id:next', server_modified: '2028-12-31T20:00:00Z' },
++      ] : [], has_more: false });
++    }
++    if (path === '/2/files/get_thumbnail_v2') {
++      if (mode === 'unsupported') return new Response('', { status: 409 });
++      const file_metadata = { ...file, rev: mode === 'changed' ? 'v2' : file.rev };
++      return new Response(sample, { headers: { 'Dropbox-API-Result': JSON.stringify({ file_metadata }) } });
++    }
++    if (path === '/v1/file_uploads') return Response.json({ id: upload });
++    if (path.endsWith('/send')) {
++      const photo = options.body.get('file');
++      assert.match(photo.name, /^meal-[0-9a-f]{64}\.jpg$/);
++      assert.deepEqual(new Uint8Array(await photo.arrayBuffer()), clean);
++      return Response.json({ id: upload, status: 'uploaded' });
++    }
++    if (path === '/v1/pages/p' && options.method === 'PATCH') {
++      const [item] = JSON.parse(options.body).properties['Meal Photos'].files;
++      assert.deepEqual(item.file_upload, { id: upload });
++      assert.equal(item.type, 'file_upload');
++      files = [{ type: 'file', name: item.name, file: { url: 'https://signed.invalid/sensitive' } }];
++      return Response.json({ id: 'p' });
++    }
++    throw new Error('Unexpected request');
++  });
++  const env = { ...live, MEAL_PHOTOS_MARK_WRITE: () => { marked++; } };
++  const execution_date = '2029-01-01';
++  const result = await (await run({ execution_date }, env)).json();
++  assert.equal(result.target_date, '2028-12-31');
++  assert.deepEqual(paths, ['/2028_meal', '/2029_meal']);
++  assert.equal(result.added, 1);
++  assert.ok(marked > 0);
++  const second = await (await run({ date: execution_date }, env)).json();
++  assert.equal(second.skipped, 1);
++  assert.equal(second.added, 0);
++  files = [];
++  for (mode of ['unsupported', 'changed']) {
++    assert.equal((await run({ execution_date }, env)).status, 502);
++  }
++  assert.equal(calls.filter(path => path === '/v1/file_uploads').length, 1);
++  assert.equal(calls.some(path => path.includes('sharing/')), false);
++  assert.doesNotMatch(JSON.stringify(events), /sensitive|id:fixture/);
++});
+diff --git a/workers/src/legacy.ts b/workers/src/legacy.ts
+index 602d2c5..b5ea9bc 100644
+--- a/workers/src/legacy.ts
++++ b/workers/src/legacy.ts
+@@ -1,14 +1,18 @@
++import { executionDay, mealWindow, validPolicy } from "./services/meal_policy.ts";
++import { privatePhotoName, attachPrivatePhoto } from "./services/private_meal_photo.ts";
+ import { safeJobLog, boundedFetch } from "../../shared/safe-log.mjs";
+-import { requireBearerAuth } from "./utils/auth";
++import { requireBearerAuth } from "./utils/auth.ts";
+ import {
+   buildValidationDebugInfo,
+   normalizeHealthPayload,
+   upsertHealthDailyPage,
+   validateHealthPayload,
+   type LegacyHealthPayload,
+-} from "./services/legacy_health_daily_service";
++} from "./services/legacy_health_daily_service.ts";
+
+ export interface Env {
++  PFC_MODE?: string;
++  PFC_CUTOVER_DATE?: string;
+   MEAL_PHOTOS_ABORT_SIGNAL?: AbortSignal;
+   MEAL_PHOTOS_MARK_WRITE?: () => void;
+   NOTION_TOKEN: string;
+@@ -42,11 +46,13 @@ type DropboxFileEntry = {
+   path_lower?: string;
+   path_display?: string;
+   server_modified: string;
++  rev?: string;
+ };
+
+ type NotionFileReference = {
+   name?: string;
+-  type: "external" | "file";
++  type: "external" | "file" | "file_upload";
++  file_upload?: { id: string };
+   external?: { url: string };
+   file?: { url: string; expiry_time?: string };
+ };
+@@ -72,6 +78,7 @@ type DailyLogPageCandidate = {
+   created_time?: string;
+ };
+
++type MealPhotoFailure = Extract<MealPhotoRunResult, { ok: false }>;
+ type MealPhotoRunResult =
+   | {
+       ok: true;
+@@ -329,7 +336,7 @@ const isDropboxAccessTokenExpiredError = (status: number, text: string): boolean
+   return Boolean(summary && summary.includes("expired_access_token"));
+ };
+
+-const buildDropboxApiError = (status: number, text: string): MealPhotoRunResult => ({
++const buildDropboxApiError = (status: number, text: string): MealPhotoFailure => ({
+   ok: false,
+   error: isDropboxAccessTokenExpiredError(status, text)
+     ? "dropbox_access_token_expired"
+@@ -449,65 +456,6 @@ const jstFormatter = new Intl.DateTimeFormat("en-CA", {
+
+ const formatJstDate = (date: Date): string => jstFormatter.format(date);
+
+-const parseYmd = (value: string): { year: number; month: number; day: number } | null => {
+-  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+-  if (!match) {
+-    return null;
+-  }
+-
+-  const year = Number(match[1]);
+-  const month = Number(match[2]);
+-  const day = Number(match[3]);
+-  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
+-    return null;
+-  }
+-
+-  return { year, month, day };
+-};
+-
+-const getMealPhotoWindowByExecutionDateJst = (
+-  requestedExecutionDate?: string,
+-): { targetDate: string; windowStartJst: Date; windowEndJst: Date } => {
+-  const now = new Date();
+-  const executionDate = requestedExecutionDate?.trim() || formatJstDate(now);
+-  const executionYmd = parseYmd(executionDate);
+-
+-  if (!executionYmd) {
+-    const fallbackExecutionDate = formatJstDate(now);
+-    const fallbackExecutionYmd = parseYmd(fallbackExecutionDate) as {
+-      year: number;
+-      month: number;
+-      day: number;
+-    };
+-    const windowEndJst = new Date(
+-      `${fallbackExecutionDate}T05:00:00+09:00`,
+-    );
+-    const windowStartJst = new Date(windowEndJst.getTime() - 24 * 60 * 60 * 1000);
+-    const targetDate = formatJstDate(windowStartJst);
+-    safeJobLog("MEAL_PHOTOS_INVALID_EXECUTION_DATE", {
+-      requestId: currentRequestId,
+-      requestedExecutionDate,
+-      fallbackExecutionDate,
+-    });
+-    return { targetDate, windowStartJst, windowEndJst };
+-  }
+-
+-  const executionDateUtc = Date.UTC(
+-    executionYmd.year,
+-    executionYmd.month - 1,
+-    executionYmd.day,
+-  );
+-  const prevDate = new Date(executionDateUtc - 24 * 60 * 60 * 1000);
+-  const prevDateYmd = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, "0")}-${String(
+-    prevDate.getUTCDate(),
+-  ).padStart(2, "0")}`;
+-
+-  const windowStartJst = new Date(`${prevDateYmd}T05:00:00+09:00`);
+-  const windowEndJst = new Date(`${executionDate}T05:00:00+09:00`);
+-  const targetDate = prevDateYmd;
+-  return { targetDate, windowStartJst, windowEndJst };
+-};
+-
+ const imageExtensions = new Set([
+   ".jpg",
+   ".jpeg",
+@@ -790,7 +738,7 @@ const getMealPhotoSkipReason = (
+
+ const listDropboxFiles = async (
+   env: Env,
+-): Promise<{ ok: true; files: DropboxFileEntry[] } | MealPhotoRunResult> => {
++): Promise<{ ok: true; files: DropboxFileEntry[] } | MealPhotoFailure> => {
+   const files: DropboxFileEntry[] = [];
+   let cursor: string | null = null;
+   let hasMore = true;
+@@ -818,6 +766,9 @@ const listDropboxFiles = async (
+     }
+
+     hasMore = Boolean(result.json.has_more);
++    if (hasMore && (!result.json.cursor || typeof result.json.cursor !== "string" || result.json.cursor === cursor)) {
++      return { ok: false, error: "Dropbox returned an invalid cursor" };
++    }
+     cursor = typeof result.json.cursor === "string" ? result.json.cursor : null;
+     if (!hasMore) {
+       break;
+@@ -830,7 +781,7 @@ const listDropboxFiles = async (
+ const getDropboxSharedLink = async (
+   env: Env,
+   entry: DropboxFileEntry,
+-): Promise<{ ok: true; url: string } | MealPhotoRunResult> => {
++): Promise<{ ok: true; url: string } | MealPhotoFailure> => {
+   const path = getDropboxPath(entry);
+   if (!path) {
+     return { ok: false, error: "Dropbox file path missing" };
+@@ -983,7 +934,7 @@ const hasNonEmptyProperty = (properties: Record<string, unknown>, propName: stri
+   return false;
+ };
+
+-const validateDailyLogSchema = async (env: Env): Promise<{ ok: true } | MealPhotoRunResult> => {
++const validateDailyLogSchema = async (env: Env): Promise<{ ok: true } | MealPhotoFailure> => {
+   const dbId = resolveDailyLogDbId(env);
+   const { dateProp, targetDateProp, titleProp, mealPhotosProp, sourceProp } = resolveMealPhotoProps(env);
+   if (!dbId) return { ok: false, error: "Daily Log database id missing", detail: "Set DAILY_LOG_DB_ID or HEALTH_DB_ID" };
+@@ -1064,7 +1015,7 @@ const ensureDailyLogPageByDate = async (
+   date: string,
+ ): Promise<
+   | { ok: true; pageId: string; canonicalPageId: string; canonicalPage: DailyLogPageCandidate; duplicatePages: DailyLogPageCandidate[]; duplicateCount: number; existingState: MealPhotosExistingState; mergedDuplicateMealPhotosCount: number; duplicateDetected: boolean; duplicateMealPhotosExistingCount: number }
+-  | MealPhotoRunResult
++  | MealPhotoFailure
+ > => {
+   const { dateProp, targetDateProp, titleProp } = resolveMealPhotoProps(env);
+   const queryBody = {
+@@ -1227,7 +1178,11 @@ const runMealPhotos = async (
+ ): Promise<MealPhotoRunResult> => {
+   const now = new Date();
+   const { targetDate, windowStartJst, windowEndJst } =
+-    getMealPhotoWindowByExecutionDateJst(requestedDate);
++    mealWindow(requestedDate ?? formatJstDate(now));
++  if (!validPolicy(env) || (env.PFC_MODE === "LIVE" && (!env.DAILY_LOG_DB_ID ||
++      env.DAILY_LOG_DB_ID.replaceAll("-", "") === env.HEALTH_DB_ID?.replaceAll("-", "")))) {
++    return { ok: false, error: "Invalid meal policy or Daily Log configuration" };
++  }
+   // LOG: Date calculation with requestId
+   safeJobLog("MEAL_PHOTOS_DATE_CALC", {
+     requestId: currentRequestId,
+@@ -1251,7 +1206,7 @@ const runMealPhotos = async (
+     };
+   }
+
+-  let schemaCheck: { ok: true } | MealPhotoRunResult;
++  let schemaCheck: { ok: true } | MealPhotoFailure;
+   try {
+     schemaCheck = await validateDailyLogSchema(env);
+   } catch (error) {
+@@ -1275,12 +1230,23 @@ const runMealPhotos = async (
+     };
+   }
+
+-  const listResult = await listDropboxFiles(env);
+-  if (!listResult.ok) {
+-    return listResult;
++  const configured = getMealPhotosFolderPath(env)!;
++  // On January 1, the preceding 05:00–05:00 interval spans two calendar folders.
++  const years = new Set([targetDate.slice(0, 4), formatJstDate(windowEndJst).slice(0, 4)]);
++  const folders = env.PFC_MODE === "LIVE" && /^\/20\d\d_meal$/.test(configured)
++    ? Array.from(years, year => "/" + year + "_meal") : [configured];
++  const files: DropboxFileEntry[] = [];
++  for (const path of folders) {
++    const result = await listDropboxFiles({ ...env, MEAL_PHOTOS_FOLDER_PATH: path });
++    if (!result.ok) {
++      if (folders.length > 1 && result.status === 409 &&
++          getDropboxErrorSummary(result.detail ?? "")?.startsWith("path/not_found/") && path !== folders[0]) continue;
++      return result;
++    }
++    files.push(...result.files);
+   }
+
+-  const targetFiles = listResult.files.filter((entry) => {
++  const targetFiles = files.filter((entry) => {
+     if (!isImageFile(entry.name)) {
+       return false;
+     }
+@@ -1294,7 +1260,7 @@ const runMealPhotos = async (
+   safeJobLog("MEAL_PHOTOS_COUNT", {
+     requestId: currentRequestId,
+     targetDate,
+-    totalDropboxFiles: listResult.files.length,
++    totalDropboxFiles: files.length,
+     targetFiles: targetFiles.length,
+   });
+
+@@ -1383,6 +1349,20 @@ const runMealPhotos = async (
+       continue;
+     }
+
++    if (env.PFC_MODE === "LIVE") {
++      const name = await privatePhotoName(entry.id);
++      if (existingFiles.some(file => file.name === name) || newFiles.some(file => file.name === name)) {
++        skipped += 1;
++        continue;
++      }
++      try {
++        newFiles.push(await attachPrivatePhoto(env, await getDropboxAccessToken(env), entry, name));
++      } catch {
++        return { ok: false, error: "Private meal photo upload failed", code: "private_attachment_failed" };
++      }
++      continue;
++    }
++
+     const linkResult = await getDropboxSharedLink(env, entry);
+     if (!linkResult.ok) {
+       return linkResult;
+@@ -1415,7 +1395,7 @@ const runMealPhotos = async (
+   safeJobLog("MEAL_PHOTOS_DEDUP_SUMMARY", {
+     requestId: currentRequestId,
+     targetDate,
+-    dropboxTotalCount: listResult.files.length,
++    dropboxTotalCount: files.length,
+     targetDateCount: targetFiles.length,
+     notionExistingCount: existingFiles.length,
+     mealPhotosExistingFileCount,
+@@ -1474,6 +1454,7 @@ const runMealPhotos = async (
+     `https://api.notion.com/v1/pages/${pageResult.pageId}`,
+     {
+       method: "PATCH",
++      ...(env.PFC_MODE === "LIVE" ? { headers: { "Notion-Version": "2025-09-03" } } : {}),
+       body: JSON.stringify({
+         properties: {
+           [resolveMealPhotoProps(env).mealPhotosProp]: {
+@@ -1597,19 +1578,11 @@ const handleMealPhotosRun = async (
+
+   let requestedDate: string | undefined;
+   try {
+-    if (request.headers.get("Content-Type")?.includes("application/json")) {
+-      const body = (await request.json()) as { date?: string };
+-      // LOG: Request JSON body with requestId
+-      safeJobLog("MEAL_PHOTOS_REQUEST_BODY", {
+-        requestId,
+-        body: { hasDate: typeof body?.date === "string", date: body?.date ?? null },
+-      });
+-      if (typeof body?.date === "string" && body.date.trim()) {
+-        requestedDate = body.date.trim();
+-      }
+-    }
+-  } catch (error) {
+-    return jsonResponse({ ok: false, error: "Invalid JSON", requestId }, 400);
++    const raw = await request.text();
++    if (raw.length > 2048) return jsonResponse({ ok: false, error: "Request too large", requestId }, 413);
++    requestedDate = executionDay(JSON.parse(raw || "{}"));
++  } catch {
++    return jsonResponse({ ok: false, error: "Invalid request or execution date", requestId }, 400);
+   }
+
+   try {
+@@ -1639,7 +1612,7 @@ const handleMealPhotosRun = async (
+       message: error instanceof Error ? error.message : String(error),
+       stack: error instanceof Error ? error.stack : undefined,
+     });
+-    safeJobLog("Meal photos run crashed", error);
++    safeJobLog("Meal photos run crashed");
+     return jsonResponse({ ok: false, error: "Internal Server Error", requestId }, 500);
+   }
+ };
+diff --git a/workers/src/services/legacy_health_daily_service.ts b/workers/src/services/legacy_health_daily_service.ts
+index 07ca6a4..5f4e13b 100644
+--- a/workers/src/services/legacy_health_daily_service.ts
++++ b/workers/src/services/legacy_health_daily_service.ts
+@@ -1,3 +1,4 @@
++import { validDay, validPolicy } from "./meal_policy.ts";
+ import type { Env } from "../types";
+
+ export type LegacyHealthPayload = {
+@@ -349,8 +350,10 @@ export const buildHealthPartialProps = (
+ ): Record<string, unknown> => {
+   const props: Record<string, unknown> = {};
+
+-  for (const { payloadKey, notionProp, scalePercent } of NUMERIC_FIELDS) {
+-    assignNumberProp(props, notionProp, payload[payloadKey], { scalePercent });
++  for (const field of NUMERIC_FIELDS) {
++    assignNumberProp(props, field.notionProp, payload[field.payloadKey], {
++      scalePercent: "scalePercent" in field ? field.scalePercent : false,
++    });
+   }
+
+   for (const { payloadKey, notionProp } of DATE_FIELDS) {
+@@ -395,33 +398,53 @@ const logNotionPropertyError = (
+   console.error("HEALTH_DAILY_NOTION_PROPERTY_ERROR", {
+     ...context,
+     status: result.status,
+-    detailPreview: result.text.slice(0, 500),
++    errorCode: "notion_property_error",
+   });
+ };
+
++const hasHealthMeasurements = (payload: LegacyHealthPayload): boolean =>
++  NUMERIC_FIELDS.some(({ payloadKey }) => isFiniteNumber(payload[payloadKey]))
++    || DATE_FIELDS.some(({ payloadKey }) => {
++      const value = payload[payloadKey];
++      return typeof value === "string" && isIso8601DateTimeString(value);
++    });
++
+ export const upsertHealthDailyPage = async (
+   env: Env,
+   payload: LegacyHealthPayload,
+   notionRequest: NotionRequestFn,
+ ): Promise<
+-  | { ok: true; action: "updated" | "created"; date: string }
++  | { ok: true; action: "updated" | "created" | "ignored"; date: string }
+   | { ok: false; status: number; body: { ok: false; error: string; status: number; detail: string } }
+ > => {
+-  const databaseId = getHealthDatabaseId(env);
+-  if (!databaseId) {
++  const date = (payload.date ?? "").trim();
++  if (!validPolicy(env) || (env.PFC_MODE === "LIVE" && !validDay(date))) {
++    return { ok: false, status: 422, body: {
++      ok: false, error: "Invalid meal cutover or date", status: 422, detail: "Check LIVE date policy",
++    } };
++  }
++  if (env.PFC_MODE === "LIVE" && date >= env.PFC_CUTOVER_DATE!) {
++    const { protein, fat, carb, kcal, ...other } = payload;
++    if ([protein, fat, carb, kcal].some(Number.isFinite) && !hasHealthMeasurements(other)) {
++      return { ok: true, action: "ignored", date };
++    }
++    payload = other;
++  }
++  const databaseId = env.PFC_MODE === "LIVE" ? env.HEALTH_DB_ID : getHealthDatabaseId(env);
++  if (!databaseId || (env.PFC_MODE === "LIVE" &&
++      databaseId.replaceAll("-", "") === env.DAILY_LOG_DB_ID?.replaceAll("-", ""))) {
+     return {
+       ok: false,
+       status: 500,
+       body: {
+         ok: false,
+-        error: "HEALTH_DB_ID (or DAILY_LOG_DB_ID) is required",
++        error: env.PFC_MODE === "LIVE" ? "Distinct HEALTH_DB_ID required" : "HEALTH_DB_ID (or DAILY_LOG_DB_ID) is required",
+         status: 500,
+         detail: "Missing Notion database configuration",
+       },
+     };
+   }
+
+-  const date = (payload.date ?? "").trim();
+   const partialProps = buildHealthPartialProps(payload);
+   const dateProp = getHealthDateProp(env);
+   const titleProp = getHealthTitleProp(env);
+@@ -435,7 +458,7 @@ export const upsertHealthDailyPage = async (
+         equals: date,
+       },
+     },
+-    page_size: 1,
++    page_size: env.PFC_MODE === "LIVE" ? 2 : 1,
+   };
+
+   const queryResult = await notionRequest(
+@@ -471,6 +494,11 @@ export const upsertHealthDailyPage = async (
+
+   const results = queryResult.json.results as Array<{ id: string }>;
+
++  if (env.PFC_MODE === "LIVE" && (results.length > 1 || queryResult.json.has_more)) {
++    return { ok: false, status: 409, body: {
++      ok: false, error: "Ambiguous Health date", status: 409, detail: "Multiple matching Health rows",
++    } };
++  }
+   if (results.length > 0) {
+     if (Object.keys(partialProps).length === 0) {
+       return { ok: true, action: "updated", date };
+diff --git a/workers/src/services/meal_policy.ts b/workers/src/services/meal_policy.ts
+new file mode 100644
+index 0000000..1dbcc3d
+--- /dev/null
++++ b/workers/src/services/meal_policy.ts
+@@ -0,0 +1,35 @@
++export type MealPolicy = {
++  PFC_MODE?: string;
++  PFC_CUTOVER_DATE?: string;
++};
++
++export function validDay(value: unknown): value is string {
++  if (typeof value !== "string" || !/^20\d\d-\d\d-\d\d$/.test(value)) return false;
++  const date = new Date(value + "T00:00:00Z");
++  return Number.isFinite(+date) && date.toISOString().slice(0, 10) === value;
++}
++
++// Both supported names designate the JST execution date. The target is derived once.
++export function executionDay(input: unknown): string | undefined {
++  if (!input || typeof input !== "object" || Array.isArray(input) || "target_date" in input) {
++    throw new Error("invalid_request");
++  }
++  const { date, execution_date } = input as Record<string, unknown>;
++  if (date !== undefined && !validDay(date)) throw new Error("invalid_execution_date");
++  if (execution_date !== undefined && !validDay(execution_date)) throw new Error("invalid_execution_date");
++  if (date && execution_date && date !== execution_date) throw new Error("conflicting_dates");
++  return date ?? execution_date;
++}
++
++export function mealWindow(execution: string) {
++  if (!validDay(execution)) throw new Error("invalid_execution_date");
++  const windowEndJst = new Date(execution + "T05:00:00+09:00");
++  const windowStartJst = new Date(+windowEndJst - 86_400_000);
++  const targetDate = new Date(Date.parse(execution) - 86_400_000).toISOString().slice(0, 10);
++  return { targetDate, windowStartJst, windowEndJst };
++}
++
++export function validPolicy(env: MealPolicy) {
++  const mode = env.PFC_MODE ?? "OFF";
++  return mode === "OFF" || mode === "SHADOW" || (mode === "LIVE" && validDay(env.PFC_CUTOVER_DATE));
++}
+diff --git a/workers/src/services/private_meal_photo.ts b/workers/src/services/private_meal_photo.ts
+new file mode 100644
+index 0000000..3cf242a
+--- /dev/null
++++ b/workers/src/services/private_meal_photo.ts
+@@ -0,0 +1,88 @@
++type PrivatePhotoEnv = {
++  NOTION_TOKEN: string;
++  MEAL_PHOTOS_ABORT_SIGNAL?: AbortSignal;
++  MEAL_PHOTOS_MARK_WRITE?: () => void;
++};
++
++// A stable, opaque name lets a repeated run recognize a Notion-hosted file.
++// Never copy the original path, filename or a signed URL into this name.
++export async function privatePhotoName(id: string) {
++  const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(id));
++  return "meal-" + Array.from(new Uint8Array(bytes), b => b.toString(16).padStart(2, "0")).join("") + ".jpg";
++}
++
++// Strip APP and comment segments (including EXIF, GPS, XMP and IPTC).
++// Keep entropy-coded scans intact, including byte-stuffing and restart markers.
++export function stripJpegMetadata(bytes: Uint8Array) {
++  const invalid = () => { throw new Error("invalid_meal_preview"); };
++  if (bytes[0] !== 255 || bytes[1] !== 216) invalid();
++  const clean = new Uint8Array(bytes.length);
++  clean.set(bytes.subarray(0, 2));
++  let offset = 2, written = 2, scan = false;
++  while (offset < bytes.length) {
++    const start = offset;
++    if (bytes[offset++] !== 255) invalid();
++    while (bytes[offset] === 255) offset++;
++    const type = bytes[offset++];
++    if (type === 217 && scan) {
++      clean.set([255, 217], written);
++      return clean.slice(0, written + 2);
++    }
++    const length = (bytes[offset] << 8) + bytes[offset + 1];
++    if (length < 2 || offset + length > bytes.length) invalid();
++    offset += length;
++    if ((type >= 224 && type <= 239) || type === 254) continue;
++    if (type === 218) {
++      scan = true;
++      while (offset < bytes.length) {
++        if (bytes[offset] !== 255) { offset++; continue; }
++        const next = bytes[offset + 1];
++        if (next !== 0 && !(next >= 208 && next <= 215)) break;
++        offset += 2;
++      }
++    }
++    clean.set(bytes.subarray(start, offset), written);
++    written += offset - start;
++  }
++  throw new Error("incomplete_meal_preview");
++}
++
++export async function attachPrivatePhoto(
++  env: PrivatePhotoEnv, dropboxToken: string, entry: { id: string; rev?: string }, name: string,
++) {
++  const post = async (url: string, headers: Record<string, string>, body?: BodyInit) => {
++    const deadline = AbortSignal.timeout(30_000);
++    const signal = env.MEAL_PHOTOS_ABORT_SIGNAL
++      ? AbortSignal.any([env.MEAL_PHOTOS_ABORT_SIGNAL, deadline]) : deadline;
++    const response = await fetch(url, { method: "POST", redirect: "manual", headers, body, signal });
++    if (!response.ok) throw new Error("private_attachment_failed");
++    return response;
++  };
++
++  // Ask Dropbox for a bounded, oriented JPEG. Unsupported formats fail closed.
++  const preview = await post("https://content.dropboxapi.com/2/files/get_thumbnail_v2", {
++    Authorization: "Bearer " + dropboxToken,
++    "Dropbox-API-Arg": JSON.stringify({
++      resource: { ".tag": "path", path: entry.id }, format: "jpeg", size: "w1024h768", mode: "strict",
++    }),
++  });
++  const result = JSON.parse(preview.headers.get("Dropbox-API-Result") ?? "{}");
++  if (result.file_metadata?.id !== entry.id || !entry.rev || result.file_metadata.rev !== entry.rev) {
++    throw new Error("meal_revision_changed");
++  }
++  const jpeg = stripJpegMetadata(new Uint8Array(await preview.arrayBuffer()));
++  const form = new FormData();
++  form.append("file", new Blob([jpeg], { type: "image/jpeg" }), name);
++
++  const api = "https://api.notion.com/v1/file_uploads";
++  const auth = { Authorization: "Bearer " + env.NOTION_TOKEN, "Notion-Version": "2025-09-03" };
++  env.MEAL_PHOTOS_MARK_WRITE?.();
++  const create = await post(api, { ...auth, "Content-Type": "application/json" },
++    JSON.stringify({ mode: "single_part", filename: name, content_type: "image/jpeg" }));
++  const { id } = await create.json() as { id: string };
++  if (!/^[0-9a-f-]{36}$/i.test(id)) throw new Error("invalid_meal_upload_id");
++  const upload = await post(api + "/" + id + "/send", auth, form);
++  const uploaded = await upload.json() as { id: string; status: string };
++  if (uploaded.id !== id || uploaded.status !== "uploaded") throw new Error("meal_upload_incomplete");
++  return { name, type: "file_upload" as const, file_upload: { id } };
++}
+diff --git a/workers/src/types.ts b/workers/src/types.ts
+index 217666f..a93233f 100644
+--- a/workers/src/types.ts
++++ b/workers/src/types.ts
+@@ -1,4 +1,6 @@
+ export interface Env {
++  PFC_MODE?: string;
++  PFC_CUTOVER_DATE?: string;
+   MEAL_PHOTOS_EXECUTOR?: "github" | "local" | "paused";
+   MEAL_PHOTOS_FIRST_EXECUTION_DATE?: string;
+   MEAL_PHOTOS_ABORT_SIGNAL?: AbortSignal;

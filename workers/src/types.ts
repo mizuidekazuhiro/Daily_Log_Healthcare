@@ -1,4 +1,6 @@
 export interface Env {
+  PFC_MODE?: string;
+  PFC_CUTOVER_DATE?: string;
   NOTION_TOKEN: string;
   HEALTH_API_KEY: string;
   SUPPLEMENTS_DB_ID?: string;

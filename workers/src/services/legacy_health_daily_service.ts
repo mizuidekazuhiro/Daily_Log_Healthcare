@@ -1,3 +1,4 @@
+import { validDay, validPolicy } from "./meal_policy.ts";
 import type { Env } from "../types";
 import { HEALTH_PROP, buildHealthPartialProps, hasHealthMeasurements } from "./legacy_health_daily_pure.ts";
 import type { LegacyHealthPayload } from "./legacy_health_daily_pure.ts";
@@ -18,7 +19,7 @@ export type NotionRequestFn = (
 ) => Promise<NotionRequestResult>;
 
 export type HealthDailyUpsertResult =
-  | { ok: true; action: "updated" | "created"; date: string }
+  | { ok: true; action: "updated" | "created" | "ignored"; date: string }
   | { ok: false; status: number; body: { ok: false; error: string; status: number; detail: string; error_code?: string } };
 
 const getHealthDatabaseId = (env: Env): string | null =>
@@ -56,21 +57,34 @@ export const upsertHealthDailyPage = async (
   payload: LegacyHealthPayload,
   notionRequest: NotionRequestFn,
 ): Promise<HealthDailyUpsertResult> => {
-  const databaseId = getHealthDatabaseId(env);
-  if (!databaseId) {
+  const date = (payload.date ?? "").trim();
+  if (!validPolicy(env) || (env.PFC_MODE === "LIVE" && !validDay(date))) {
+    return { ok: false, status: 422, body: {
+      ok: false, error: "Invalid meal cutover or date", status: 422, detail: "Check LIVE date policy",
+    } };
+  }
+  if (env.PFC_MODE === "LIVE" && date >= env.PFC_CUTOVER_DATE!) {
+    const { protein, fat, carb, kcal, ...other } = payload;
+    if ([protein, fat, carb, kcal].some(Number.isFinite) && !hasHealthMeasurements(other)) {
+      return { ok: true, action: "ignored", date };
+    }
+    payload = other;
+  }
+  const databaseId = env.PFC_MODE === "LIVE" ? env.HEALTH_DB_ID : getHealthDatabaseId(env);
+  if (!databaseId || (env.PFC_MODE === "LIVE" &&
+      databaseId.replaceAll("-", "") === env.DAILY_LOG_DB_ID?.replaceAll("-", ""))) {
     return {
       ok: false,
       status: 500,
       body: {
         ok: false,
-        error: "HEALTH_DB_ID (or DAILY_LOG_DB_ID) is required",
+        error: env.PFC_MODE === "LIVE" ? "Distinct HEALTH_DB_ID required" : "HEALTH_DB_ID (or DAILY_LOG_DB_ID) is required",
         status: 500,
         detail: "Missing Notion database configuration",
       },
     };
   }
 
-  const date = (payload.date ?? "").trim();
   // Metadata alone must not create an empty Health page or report an update.
   // Keep all measurements optional individually, including weight-only updates.
   if (!hasHealthMeasurements(payload)) {
@@ -100,7 +114,7 @@ export const upsertHealthDailyPage = async (
         equals: date,
       },
     },
-    page_size: 1,
+    page_size: env.PFC_MODE === "LIVE" ? 2 : 1,
   };
 
   const queryResult = await notionRequest(
@@ -136,6 +150,11 @@ export const upsertHealthDailyPage = async (
 
   const results = queryResult.json.results as Array<{ id: string }>;
 
+  if (env.PFC_MODE === "LIVE" && (results.length > 1 || queryResult.json.has_more)) {
+    return { ok: false, status: 409, body: {
+      ok: false, error: "Ambiguous Health date", status: 409, detail: "Multiple matching Health rows",
+    } };
+  }
   if (results.length > 0) {
     if (Object.keys(partialProps).length === 0) {
       return { ok: true, action: "updated", date };
