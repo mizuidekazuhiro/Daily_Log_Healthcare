@@ -1,6 +1,7 @@
 """Codex-only local photo staging. Links travel by hidden stdin, never via argv."""
 
 import getpass
+import hashlib
 import json
 import re
 import sys
@@ -74,6 +75,8 @@ def photo(data):
     path.write_bytes(img)
     return {
         "hash": h,
+        "received": data["server"],
+        "staged_sha256": hashlib.sha256(img).hexdigest(),
         "time": t.astimezone(JST).isoformat(timespec="seconds"),
         "source": why,
         "day": date_for(t),

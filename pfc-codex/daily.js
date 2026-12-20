@@ -113,6 +113,7 @@ async function scan(){
   text({newPhotos:pending.length,skipped:list.length-pending.length,days:[...new Set(pending.map(x=>x.day))]});
   if(pending.length){
     const masters=await query(master,{type:"property",property:"使用中",propertyType:"checkbox",operator:"checkbox_is",value:{type:"exact",value:true}});
+    store("pfcCompareMasters",masters.map(m=>Object.fromEntries(["料理名","別名","規格","ブランド","基準量","単位","根拠","調理状態",...keys].map(k=>[k,m[k]]))));
     text(masters.map(m=>Object.fromEntries(["url","料理名","別名","規格","ブランド","基準量","単位","根拠",...keys].map(k=>[k,m[k]]))));
     for(const [i,x] of pending.entries()){
       text({photo:i+1,time:x.time,day:x.day,source:x.source});

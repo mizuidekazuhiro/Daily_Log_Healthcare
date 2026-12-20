@@ -254,7 +254,7 @@ class Journal:
             """select count(*),coalesce(sum(paid),0),
             coalesce(sum(case when paid is null then reserved else 0 end),0)
             from costs join state on state.k='attempt:'||costs.id
-            where state.v like ? and (costs.id like 'trial:%' or costs.id like 'live:%')""",
+            where state.v like ? and (costs.id like 'trial:%' or costs.id like 'live:%' or costs.id like 'compare:%')""",
             ('"' + day + "T%",),
         ).fetchone()
         return {
@@ -293,7 +293,7 @@ class Journal:
                 "ledger_invalid",
             )
             return owner
-        if id.startswith(("live:", "trial:")) and ":web:" not in id:
+        if id.startswith(("live:", "trial:", "compare:")) and ":web:" not in id:
             require(
                 self.get("group_result:" + id) is None
                 and self.get("group_notes:" + id) is None
@@ -404,7 +404,7 @@ class Journal:
             monthly, trial = self.db.execute(
                 """select
                 coalesce(sum(case when month=? then paid else 0 end),0),
-                coalesce(sum(case when id not like 'live:%' then paid else 0 end),0)
+                coalesce(sum(case when id not like 'live:%' and id not like 'compare:%' then paid else 0 end),0)
                 from costs where id not like 'mock:%'""",
                 (month,),
             ).fetchone()
@@ -500,6 +500,17 @@ class Journal:
                 cached = self.cached(id)
                 if cached is not None:
                     return cached
+            if not web and (live or id.startswith("trial:")):
+                for member in members or [id]:
+                    comparison = "compare:" + member.split(":")[-1]
+                    self.owner(comparison)
+                    require(
+                        not self.get("group_owner:" + comparison)
+                        and not self.db.execute(
+                            "select 1 from costs where id=?", (comparison,)
+                        ).fetchone(),
+                        "other_mode",
+                    )
             if members:
                 for member in members:
                     h = member.split(":")[-1]
@@ -556,7 +567,13 @@ class Journal:
             )
             caps = [("month=?", (month,), limit)]
             if not live:
-                caps.append(("id not like 'live:%'", (), trial_limit))
+                caps.append(
+                    (
+                        "id not like 'live:%' and id not like 'compare:%'",
+                        (),
+                        trial_limit,
+                    )
+                )
             for where, args, cap in caps:
                 used = self.db.execute(
                     "select coalesce(sum(coalesce(paid,reserved)),0) from costs where "

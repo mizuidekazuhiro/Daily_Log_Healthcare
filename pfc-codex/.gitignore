@@ -4,6 +4,9 @@
 !README.md
 !RUNBOOK.md
 !daily.js
+!parallel.js
+!compare.ps1
+!pin_compare.ps1
 !stage.py
 !diary_sync.py
 !restore.py

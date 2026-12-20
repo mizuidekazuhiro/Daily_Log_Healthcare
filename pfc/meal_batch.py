@@ -284,11 +284,19 @@ def infer(j, cfg, hashes, clock, stats, *, folder=None):
             }
         )
     require(not live or list(partitions(times)) == [hashes], "meal_scope")
+    body = series_body(cfg, content, len(ids))
+    require(j.reserve(key, cfg, clock(), members=ids) is None, "group_conflict")
+    stats["new_inferences"] += 1
+    stats["group_images"] = stats.get("group_images", 0) + len(ids)
+    complete_series(j, cfg, ids, body, live=live)
+
+
+def series_body(cfg, content, size):
     require(len(dump([PROMPT_GROUP, BATCH]).encode()) < 6000, "prompt_size")
-    body = {
+    return {
         "model": cfg["pricing"]["model"],
         "store": False,
-        "max_output_tokens": 2048 * len(ids),
+        "max_output_tokens": 2048 * size,
         "reasoning": {"effort": "none"},
         "input": [{"role": "user", "content": content}],
         "text": {
@@ -300,9 +308,10 @@ def infer(j, cfg, hashes, clock, stats, *, folder=None):
             }
         },
     }
-    require(j.reserve(key, cfg, clock(), members=ids) is None, "group_conflict")
-    stats["new_inferences"] += 1
-    stats["group_images"] = stats.get("group_images", 0) + len(ids)
+
+
+def complete_series(j, cfg, ids, body, *, live):
+    key = ids[0]
     response, i, o = j.dispatch(key, lambda: ai(body, live=live))
     paid = cost(cfg["pricing"], i, o)
     parsed = None
