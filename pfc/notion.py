@@ -273,6 +273,22 @@ class Notion:
     def records(self, f):
         return [decode(r, self.schema) for r in self.query("log", f)]
 
+    def history(self, d):
+        result = self.call(
+            "data_sources/" + uid(self.c["log"]) + "/query",
+            {
+                "filter": {
+                    "and": [
+                        equals("料理名", "title", d["name"]),
+                        equals("規格", "rich_text", d["spec"]),
+                    ]
+                },
+                "sorts": [{"property": "食事日時", "direction": "descending"}],
+                "page_size": 20,
+            },
+        )
+        return [decode(r, self.schema) for r in result["results"]]
+
     def masters(self):
         return [
             decode(r, master())

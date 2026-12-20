@@ -20,6 +20,7 @@ from domain import (
     total,
     unit,
 )
+from history import Products
 from intake import (
     Dropbox,
     ai,
@@ -94,7 +95,7 @@ class Pipeline:
     def key(self, k):
         return self.ns + k
 
-    def classify(self, h, image, meta):
+    def classify(self, h, image, meta, shot=None):
         # A confirmed complete one-serving photo may be registered explicitly.
         # Similarity alone never authorizes reuse.
         if self.masters is None:
@@ -160,7 +161,9 @@ class Pipeline:
                 self.stats["cache_replays"] += 1
         require(dishes, "non_food")
         self.observed = dishes
-        return classify_dishes(dishes, self.masters, self.c["official_hosts"])
+        products = Products(self, h, shot)
+        lines = classify_dishes(dishes, self.masters, self.c["official_hosts"])
+        return [products.line(d, line) for d, line in zip(dishes, lines)]
 
     def ingest(self, h, meta, raw, stage, why):
         j = self.j
@@ -187,7 +190,7 @@ class Pipeline:
                 day = date_for(when)
                 require(day >= cfg["cutover"], "pre_cutover")
                 require(when <= self.clock() + timedelta(hours=1), "future")
-                frozen = self.classify(h, image, meta)
+                frozen = self.classify(h, image, meta, (when, basis, gps))
                 names = sorted(x["料理名"] for x in frozen)
                 candidates = j.get(self.key("recent:" + day), [])
                 if any(
@@ -249,7 +252,8 @@ class Pipeline:
                         + " / "
                         + meta["rev"]
                         + " / "
-                        + meta["server_modified"],
+                        + meta["server_modified"]
+                        + item.pop("取込情報", ""),
                     }
                 )
             j.set(self.key("snapshot:" + h), frozen)

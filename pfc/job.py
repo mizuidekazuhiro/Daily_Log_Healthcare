@@ -85,6 +85,7 @@ def main():
             "stability",
             "compare-context",
             "compare-products",
+            "public-search",
             "shadow-result",
             "import-public-page",
         ],
@@ -94,6 +95,7 @@ def main():
     parser.add_argument("--approved-fixture", type=Path)
     parser.add_argument("--truth", type=Path)
     parser.add_argument("--image-id")
+    parser.add_argument("--sample", choices=["burger", "noodles"], default="burger")
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--with-test-masters", action="store_true")
     parser.add_argument("--approve-new-photos", action="store_true")
@@ -154,6 +156,11 @@ def main():
                 j.db.execute("pragma quick_check").fetchone() == ("ok",),
                 "ledger_invalid",
             )
+            if opts.action == "public-search":
+                from public_trial import PublicTrial
+
+                print(dump(PublicTrial(j, cfg).run(opts.sample)))
+                return 0
             if opts.action == "authorize-live":
                 require(
                     opts.approve_new_photos and live_requested(cfg), "live_permission"

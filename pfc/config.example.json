@@ -27,6 +27,7 @@
   "health_db": "",
   "health": "",
   "diary_origin": "",
+  "catalog_search": false,
   "official_hosts": [],
   "context": {
     "enabled": false,

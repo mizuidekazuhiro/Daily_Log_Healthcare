@@ -315,6 +315,47 @@ class Journal:
         )
         require(os.getenv("PFC_LIVE_OPENAI_KEY"), "live_key")
 
+    def reserve_catalog(self, action, cfg, t):
+        """Only unauthenticated static GETs. Zero is not a valid AI reservation."""
+        month = t.astimezone(JST).strftime("%Y-%m")
+        with self.db:
+            self.db.execute("begin immediate")
+            require(self.costs_available and not self.get("halt"), "ledger_halt")
+            require(not self.get(action), "already_searched")
+            require(
+                not self.db.execute("""select 1 from costs where paid is null
+                or typeof(paid)!='integer' or paid<0 or typeof(reserved)!='integer'
+                or reserved<=0 or paid>reserved limit 1""").fetchone(),
+                "unsettled",
+            )
+            require(
+                not self.db.execute("""select 1 from state where k like 'attempt:%'
+                and not exists (select 1 from costs where id=substr(k,9)) limit 1""").fetchone(),
+                "ledger_invalid",
+            )
+            monthly, trial = self.db.execute(
+                """select
+                coalesce(sum(case when month=? then paid else 0 end),0),
+                coalesce(sum(case when id not like 'live:%' then paid else 0 end),0)
+                from costs where id not like 'mock:%'""",
+                (month,),
+            ).fetchone()
+            require(monthly < num(cfg["monthly_yen"], 500) * 1e6, "budget")
+            if cfg["mode"] != "LIVE":
+                require(
+                    cfg.get("trial") is True
+                    and trial < num(cfg["trial_yen"], 30) * 1e6,
+                    "budget",
+                )
+            event = {
+                "at": t.isoformat(),
+                "max_microyen": 0,
+                "reserved_microyen": 0,
+                "status": "reserved",
+            }
+            self.db.execute("insert into state values (?,?)", (action, dump(event)))
+            return event
+
     def reserve(self, id, cfg, t):
         # All amounts are integer micro-yen. No automatic re-dispatch after an ambiguous result.
         r = cfg["pricing"]
