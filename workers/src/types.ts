@@ -1,4 +1,10 @@
 export interface Env {
+  PFC_READ_TOKEN?: string;
+  PFC_LOG_SOURCE?: string;
+  DAILY_LOG_DATE_PROP?: string;
+  DAILY_LOG_TITLE_PROP?: string;
+  PFC_MODE?: string;
+  PFC_CUTOVER_DATE?: string;
   NOTION_TOKEN: string;
   HEALTH_API_KEY: string;
   SUPPLEMENTS_DB_ID?: string;

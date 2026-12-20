@@ -1,0 +1,28 @@
+{
+  "image_id": "REPLACE_WITH_DROPBOX_CONTENT_HASH",
+  "kind": "weighed",
+  "allow_external": false,
+  "truth": [
+    {
+      "name": "弁当",
+      "aliases": ["自家製弁当"],
+      "evidence": "合成例・全量1食の半分を摂取",
+      "unit": "食",
+      "amount": 0.5,
+      "Kcal": 275,
+      "Protein": 25,
+      "Fat": 5,
+      "Carb": 32.5
+    },
+    {
+      "name": "卵",
+      "unit": "個",
+      "amount": 1,
+      "evidence": "合成例",
+      "Kcal": 75,
+      "Protein": 6.5,
+      "Fat": 5.2,
+      "Carb": 0.2
+    }
+  ]
+}

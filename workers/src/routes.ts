@@ -1,3 +1,4 @@
+import { mealWidget } from "./services/meal_widget";
 import type { Env } from "./types";
 import { handleSupplementsGet } from "./handlers/supplements_get";
 import { handleSupplementIntakesPost } from "./handlers/supplement_intakes_post";
@@ -10,6 +11,7 @@ import { handleVoiceDiaryNotePost } from "./handlers/voice_diary_note_post";
 
 export const routeRequest = async (request: Request, env: Env): Promise<Response> => {
   const { pathname } = new URL(request.url);
+  if (pathname === "/api/meal-pfc/today") return mealWidget(request, env);
 
   if (pathname === "/api/supplements") {
     if (request.method !== "GET") return jsonResponse(405, { ok: false, error: "Method Not Allowed" });

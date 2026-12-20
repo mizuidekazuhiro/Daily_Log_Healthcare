@@ -1,0 +1,20 @@
+diff --git a/scripts/windows/Invoke-MealPhotos.ps1 b/scripts/windows/Invoke-MealPhotos.ps1
+index 7f39316..cf5141f 100644
+--- a/scripts/windows/Invoke-MealPhotos.ps1
++++ b/scripts/windows/Invoke-MealPhotos.ps1
+@@ -71,6 +71,15 @@ try {
+     if ($exitCode -ne 0) { Write-HealthFailure $privateState $exitCode }
+     if ($output.PSObject.Properties['missing_prior_count'] -and $output.missing_prior_count -gt 0) { Write-HealthFailure $privateState 40 }
+     $process.Dispose()
++    if ($Mode -eq 'Production' -and $Action -eq 'Run' -and -not $ExecutionDate -and -not $RetryVerified) {
++        try {
++            . (Join-Path $script:HealthRepoRoot 'pfc\Invoke-Pfc.ps1')
++            Invoke-MealPfc $privateState $config.secret_directory
++        } catch {
++            if ($exitCode -eq 0) { $exitCode = 41 }
++            Write-HealthFailure $privateState 41
++        }
++    }
+ } catch {
+     if ($childStarted -and $Mode -eq 'Production' -and $Action -eq 'Run') {
+         $exitCode = 20

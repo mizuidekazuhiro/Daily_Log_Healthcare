@@ -1,13 +1,19 @@
-import { requireBearerAuth } from "./utils/auth";
+import { executionDay, mealWindow, validPolicy } from "./services/meal_policy.ts";
+import { privatePhotoName, attachPrivatePhoto } from "./services/private_meal_photo.ts";
+import { requireBearerAuth } from "./utils/auth.ts";
 import {
   buildValidationDebugInfo,
   normalizeHealthPayload,
   upsertHealthDailyPage,
   validateHealthPayload,
   type LegacyHealthPayload,
-} from "./services/legacy_health_daily_service";
+} from "./services/legacy_health_daily_service.ts";
 
 export interface Env {
+  PFC_MODE?: string;
+  PFC_CUTOVER_DATE?: string;
+  MEAL_PHOTOS_ABORT_SIGNAL?: AbortSignal;
+  MEAL_PHOTOS_MARK_WRITE?: () => void;
   NOTION_TOKEN: string;
   DAILY_LOG_DB_ID?: string;
   HEALTH_DB_ID?: string;
@@ -39,11 +45,13 @@ type DropboxFileEntry = {
   path_lower?: string;
   path_display?: string;
   server_modified: string;
+  rev?: string;
 };
 
 type NotionFileReference = {
   name?: string;
-  type: "external" | "file";
+  type: "external" | "file" | "file_upload";
+  file_upload?: { id: string };
   external?: { url: string };
   file?: { url: string; expiry_time?: string };
 };
@@ -69,6 +77,7 @@ type DailyLogPageCandidate = {
   created_time?: string;
 };
 
+type MealPhotoFailure = Extract<MealPhotoRunResult, { ok: false }>;
 type MealPhotoRunResult =
   | {
       ok: true;
@@ -102,6 +111,17 @@ type MealPhotoRunResult =
       hint?: string;
     };
 
+// Count/status diagnostics only. Upstream errors can contain signed URLs and filenames.
+function safeJobLog(event: string, fields: unknown = {}) {
+  const safe: Record<string, number | boolean> = {};
+  if (fields && typeof fields === "object") {
+    for (const [key, value] of Object.entries(fields)) {
+      if (typeof value === "boolean" || Number.isSafeInteger(value)) safe[key] = value;
+    }
+  }
+  console.log(event, safe);
+}
+
 const NOTION_VERSION = "2022-06-28";
 
 let currentRequestId: string | null = null;
@@ -123,7 +143,7 @@ const notionRequest = async (
   | { ok: false; status: number; text: string }
 > => {
   // LOG: Notion fetch start with requestId
-  console.log("NOTION_FETCH_START", {
+  safeJobLog("NOTION_FETCH_START", {
     requestId: currentRequestId,
     url,
   });
@@ -138,7 +158,7 @@ const notionRequest = async (
   });
 
   // LOG: Notion fetch end with requestId and status
-  console.log("NOTION_FETCH_END", {
+  safeJobLog("NOTION_FETCH_END", {
     requestId: currentRequestId,
     url,
     status: response.status,
@@ -147,7 +167,7 @@ const notionRequest = async (
   if (!response.ok) {
     const text = await response.text();
     // LOG: Notion fetch error with response body preview
-    console.error("NOTION_FETCH_ERROR", {
+    safeJobLog("NOTION_FETCH_ERROR", {
       requestId: currentRequestId,
       url,
       status: response.status,
@@ -211,7 +231,7 @@ const refreshDropboxAccessToken = async (env: Env): Promise<string> => {
     client_secret: clientSecret,
   });
 
-  console.log("DROPBOX_TOKEN_REFRESH_START", {
+  safeJobLog("DROPBOX_TOKEN_REFRESH_START", {
     requestId: currentRequestId,
     url: "https://api.dropboxapi.com/oauth2/token",
     grantType: "refresh_token",
@@ -233,7 +253,7 @@ const refreshDropboxAccessToken = async (env: Env): Promise<string> => {
     text = await res.text();
   } catch (error) {
     const isAbort = error instanceof Error && error.name === "AbortError";
-    console.error("DROPBOX_TOKEN_REFRESH_ERROR", {
+    safeJobLog("DROPBOX_TOKEN_REFRESH_ERROR", {
       requestId: currentRequestId,
       reason: isAbort ? "timeout" : "network_or_runtime",
       timeoutMs,
@@ -248,7 +268,7 @@ const refreshDropboxAccessToken = async (env: Env): Promise<string> => {
     clearTimeout(timeoutId);
   }
 
-  console.log("DROPBOX_TOKEN_REFRESH_END", {
+  safeJobLog("DROPBOX_TOKEN_REFRESH_END", {
     requestId: currentRequestId,
     url: "https://api.dropboxapi.com/oauth2/token",
     status: res.status,
@@ -256,7 +276,7 @@ const refreshDropboxAccessToken = async (env: Env): Promise<string> => {
   });
 
   if (!res.ok) {
-    console.error("DROPBOX_TOKEN_REFRESH_ERROR", {
+    safeJobLog("DROPBOX_TOKEN_REFRESH_ERROR", {
       requestId: currentRequestId,
       status: res.status,
       body: text.slice(0, 300),
@@ -299,7 +319,7 @@ const parseDropboxJson = (text: string): any | null => {
   try {
     return JSON.parse(text);
   } catch (error) {
-    console.error("Dropbox API returned invalid JSON", {
+    safeJobLog("Dropbox API returned invalid JSON", {
       error: error instanceof Error ? error.message : String(error),
     });
     return null;
@@ -322,7 +342,7 @@ const isDropboxAccessTokenExpiredError = (status: number, text: string): boolean
   return Boolean(summary && summary.includes("expired_access_token"));
 };
 
-const buildDropboxApiError = (status: number, text: string): MealPhotoRunResult => ({
+const buildDropboxApiError = (status: number, text: string): MealPhotoFailure => ({
   ok: false,
   error: isDropboxAccessTokenExpiredError(status, text)
     ? "dropbox_access_token_expired"
@@ -345,7 +365,7 @@ const dropboxRequest = async (
   const makeRequest = async (token: string) => {
     const url = `https://api.dropboxapi.com/2/${endpoint}`;
     // LOG: Dropbox fetch start with requestId
-    console.log("DROPBOX_FETCH_START", {
+    safeJobLog("DROPBOX_FETCH_START", {
       requestId: currentRequestId,
       url,
     });
@@ -359,7 +379,7 @@ const dropboxRequest = async (
     });
     const text = await response.text();
     // LOG: Dropbox fetch end with requestId and status
-    console.log("DROPBOX_FETCH_END", {
+    safeJobLog("DROPBOX_FETCH_END", {
       requestId: currentRequestId,
       url,
       status: response.status,
@@ -374,7 +394,7 @@ const dropboxRequest = async (
 
   if (response.status === 401) {
     const errorSummary = getDropboxErrorSummary(text);
-    console.warn("DROPBOX_API_UNAUTHORIZED", {
+    safeJobLog("DROPBOX_API_UNAUTHORIZED", {
       requestId: currentRequestId,
       api: endpoint,
       status: response.status,
@@ -386,7 +406,7 @@ const dropboxRequest = async (
       response = retry.response;
       text = retry.text;
       if (response.status === 401) {
-        console.warn("DROPBOX_API_UNAUTHORIZED_AFTER_REFRESH", {
+        safeJobLog("DROPBOX_API_UNAUTHORIZED_AFTER_REFRESH", {
           requestId: currentRequestId,
           api: endpoint,
           status: response.status,
@@ -394,7 +414,7 @@ const dropboxRequest = async (
         });
       }
     } catch (error) {
-      console.error("Dropbox token refresh failed after 401", {
+      safeJobLog("Dropbox token refresh failed after 401", {
         endpoint,
         error: error instanceof Error ? error.message : String(error),
       });
@@ -404,7 +424,7 @@ const dropboxRequest = async (
   if (!response.ok) {
     // LOG: Dropbox fetch error with response body preview
     const errorSummary = getDropboxErrorSummary(text);
-    console.error("DROPBOX_FETCH_ERROR", {
+    safeJobLog("DROPBOX_FETCH_ERROR", {
       requestId: currentRequestId,
       api: endpoint,
       url: `https://api.dropboxapi.com/2/${endpoint}`,
@@ -440,65 +460,6 @@ const jstFormatter = new Intl.DateTimeFormat("en-CA", {
 
 const formatJstDate = (date: Date): string => jstFormatter.format(date);
 
-const parseYmd = (value: string): { year: number; month: number; day: number } | null => {
-  const match = value.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!match) {
-    return null;
-  }
-
-  const year = Number(match[1]);
-  const month = Number(match[2]);
-  const day = Number(match[3]);
-  if (!Number.isFinite(year) || !Number.isFinite(month) || !Number.isFinite(day)) {
-    return null;
-  }
-
-  return { year, month, day };
-};
-
-const getMealPhotoWindowByExecutionDateJst = (
-  requestedExecutionDate?: string,
-): { targetDate: string; windowStartJst: Date; windowEndJst: Date } => {
-  const now = new Date();
-  const executionDate = requestedExecutionDate?.trim() || formatJstDate(now);
-  const executionYmd = parseYmd(executionDate);
-
-  if (!executionYmd) {
-    const fallbackExecutionDate = formatJstDate(now);
-    const fallbackExecutionYmd = parseYmd(fallbackExecutionDate) as {
-      year: number;
-      month: number;
-      day: number;
-    };
-    const windowEndJst = new Date(
-      `${fallbackExecutionDate}T05:00:00+09:00`,
-    );
-    const windowStartJst = new Date(windowEndJst.getTime() - 24 * 60 * 60 * 1000);
-    const targetDate = formatJstDate(windowStartJst);
-    console.warn("MEAL_PHOTOS_INVALID_EXECUTION_DATE", {
-      requestId: currentRequestId,
-      requestedExecutionDate,
-      fallbackExecutionDate,
-    });
-    return { targetDate, windowStartJst, windowEndJst };
-  }
-
-  const executionDateUtc = Date.UTC(
-    executionYmd.year,
-    executionYmd.month - 1,
-    executionYmd.day,
-  );
-  const prevDate = new Date(executionDateUtc - 24 * 60 * 60 * 1000);
-  const prevDateYmd = `${prevDate.getUTCFullYear()}-${String(prevDate.getUTCMonth() + 1).padStart(2, "0")}-${String(
-    prevDate.getUTCDate(),
-  ).padStart(2, "0")}`;
-
-  const windowStartJst = new Date(`${prevDateYmd}T05:00:00+09:00`);
-  const windowEndJst = new Date(`${executionDate}T05:00:00+09:00`);
-  const targetDate = prevDateYmd;
-  return { targetDate, windowStartJst, windowEndJst };
-};
-
 const imageExtensions = new Set([
   ".jpg",
   ".jpeg",
@@ -527,14 +488,14 @@ const toDropboxRawUrl = (sharedUrl: string): string => {
     url.searchParams.set("raw", "1");
     url.searchParams.delete("dl");
     const converted = url.toString();
-    console.log("DROPBOX_URL_CONVERT", {
+    safeJobLog("DROPBOX_URL_CONVERT", {
       requestId: currentRequestId,
       host: url.host,
       hasQuery: converted.includes("?"),
     });
     return converted;
   } catch {
-    console.warn("DROPBOX_URL_CONVERT_FAILED", {
+    safeJobLog("DROPBOX_URL_CONVERT_FAILED", {
       requestId: currentRequestId,
       reason: "invalid_shared_url",
     });
@@ -781,7 +742,7 @@ const getMealPhotoSkipReason = (
 
 const listDropboxFiles = async (
   env: Env,
-): Promise<{ ok: true; files: DropboxFileEntry[] } | MealPhotoRunResult> => {
+): Promise<{ ok: true; files: DropboxFileEntry[] } | MealPhotoFailure> => {
   const files: DropboxFileEntry[] = [];
   let cursor: string | null = null;
   let hasMore = true;
@@ -809,6 +770,9 @@ const listDropboxFiles = async (
     }
 
     hasMore = Boolean(result.json.has_more);
+    if (hasMore && (!result.json.cursor || typeof result.json.cursor !== "string" || result.json.cursor === cursor)) {
+      return { ok: false, error: "Dropbox returned an invalid cursor" };
+    }
     cursor = typeof result.json.cursor === "string" ? result.json.cursor : null;
     if (!hasMore) {
       break;
@@ -821,13 +785,13 @@ const listDropboxFiles = async (
 const getDropboxSharedLink = async (
   env: Env,
   entry: DropboxFileEntry,
-): Promise<{ ok: true; url: string } | MealPhotoRunResult> => {
+): Promise<{ ok: true; url: string } | MealPhotoFailure> => {
   const path = getDropboxPath(entry);
   if (!path) {
     return { ok: false, error: "Dropbox file path missing" };
   }
 
-  console.log("DROPBOX_SHARED_LINK_LOOKUP_START", {
+  safeJobLog("DROPBOX_SHARED_LINK_LOOKUP_START", {
     requestId: currentRequestId,
     entryId: entry.id,
     path,
@@ -846,7 +810,7 @@ const getDropboxSharedLink = async (
     ? (existing.json.links as Array<{ url?: string }>)
     : [];
 
-  console.log("DROPBOX_SHARED_LINK_LOOKUP_END", {
+  safeJobLog("DROPBOX_SHARED_LINK_LOOKUP_END", {
     requestId: currentRequestId,
     entryId: entry.id,
     path,
@@ -855,7 +819,7 @@ const getDropboxSharedLink = async (
 
   const existingUrl = links.find((link) => typeof link.url === "string")?.url;
   if (existingUrl) {
-    console.log("DROPBOX_SHARED_LINK_LOOKUP_HIT", {
+    safeJobLog("DROPBOX_SHARED_LINK_LOOKUP_HIT", {
       requestId: currentRequestId,
       entryId: entry.id,
       path,
@@ -864,7 +828,7 @@ const getDropboxSharedLink = async (
     return { ok: true, url: toDropboxRawUrl(existingUrl) };
   }
 
-  console.log("DROPBOX_SHARED_LINK_CREATE_START", {
+  safeJobLog("DROPBOX_SHARED_LINK_CREATE_START", {
     requestId: currentRequestId,
     entryId: entry.id,
     path,
@@ -877,7 +841,7 @@ const getDropboxSharedLink = async (
   );
 
   if (!created.ok) {
-    console.warn("DROPBOX_SHARED_LINK_CREATE_FAILED", {
+    safeJobLog("DROPBOX_SHARED_LINK_CREATE_FAILED", {
       requestId: currentRequestId,
       entryId: entry.id,
       path,
@@ -886,7 +850,7 @@ const getDropboxSharedLink = async (
     });
 
     if (isExistingSharedLinkError(created.status, created.text)) {
-      console.log("DROPBOX_SHARED_LINK_CREATE_FALLBACK_START", {
+      safeJobLog("DROPBOX_SHARED_LINK_CREATE_FALLBACK_START", {
         requestId: currentRequestId,
         entryId: entry.id,
         path,
@@ -897,7 +861,7 @@ const getDropboxSharedLink = async (
       });
 
       if (!fallback.ok) {
-        console.error("DROPBOX_SHARED_LINK_CREATE_FALLBACK_FAILED", {
+        safeJobLog("DROPBOX_SHARED_LINK_CREATE_FALLBACK_FAILED", {
           requestId: currentRequestId,
           entryId: entry.id,
           path,
@@ -914,7 +878,7 @@ const getDropboxSharedLink = async (
         (link) => typeof link.url === "string",
       )?.url;
 
-      console.log("DROPBOX_SHARED_LINK_CREATE_FALLBACK_END", {
+      safeJobLog("DROPBOX_SHARED_LINK_CREATE_FALLBACK_END", {
         requestId: currentRequestId,
         entryId: entry.id,
         path,
@@ -930,7 +894,7 @@ const getDropboxSharedLink = async (
     return buildDropboxApiError(created.status, created.text);
   }
 
-  console.log("DROPBOX_SHARED_LINK_CREATE_END", {
+  safeJobLog("DROPBOX_SHARED_LINK_CREATE_END", {
     requestId: currentRequestId,
     entryId: entry.id,
     path,
@@ -974,7 +938,7 @@ const hasNonEmptyProperty = (properties: Record<string, unknown>, propName: stri
   return false;
 };
 
-const validateDailyLogSchema = async (env: Env): Promise<{ ok: true } | MealPhotoRunResult> => {
+const validateDailyLogSchema = async (env: Env): Promise<{ ok: true } | MealPhotoFailure> => {
   const dbId = resolveDailyLogDbId(env);
   const { dateProp, targetDateProp, titleProp, mealPhotosProp, sourceProp } = resolveMealPhotoProps(env);
   if (!dbId) return { ok: false, error: "Daily Log database id missing", detail: "Set DAILY_LOG_DB_ID or HEALTH_DB_ID" };
@@ -1006,7 +970,7 @@ const canSetDropboxSource = async (env: Env): Promise<boolean> => {
   );
 
   if (!dbResult.ok) {
-    console.warn("Notion database lookup failed; skipping Source select", {
+    safeJobLog("Notion database lookup failed; skipping Source select", {
       status: dbResult.status,
     });
     return false;
@@ -1053,7 +1017,7 @@ const ensureDailyLogPageByDate = async (
   date: string,
 ): Promise<
   | { ok: true; pageId: string; canonicalPageId: string; canonicalPage: DailyLogPageCandidate; duplicatePages: DailyLogPageCandidate[]; duplicateCount: number; existingState: MealPhotosExistingState; mergedDuplicateMealPhotosCount: number; duplicateDetected: boolean; duplicateMealPhotosExistingCount: number }
-  | MealPhotoRunResult
+  | MealPhotoFailure
 > => {
   const { dateProp, targetDateProp, titleProp } = resolveMealPhotoProps(env);
   const queryBody = {
@@ -1094,7 +1058,7 @@ const ensureDailyLogPageByDate = async (
     : [];
 
   if (results.length > 1) {
-    console.warn("Multiple Daily_Log pages found for date", {
+    safeJobLog("Multiple Daily_Log pages found for date", {
       date,
       count: results.length,
     });
@@ -1108,7 +1072,7 @@ const ensureDailyLogPageByDate = async (
   const pageId = canonicalPage?.id;
 
   if (pageId) {
-    console.log("Using existing Daily_Log page for meal photos", { date });
+    safeJobLog("Using existing Daily_Log page for meal photos", { date });
     const pageResult = await notionRequest(
       `https://api.notion.com/v1/pages/${pageId}`,
       { method: "GET" },
@@ -1189,7 +1153,7 @@ const ensureDailyLogPageByDate = async (
     return { ok: false, error: "Notion page id missing" };
   }
 
-  console.log("Created Daily_Log page for meal photos", { date });
+  safeJobLog("Created Daily_Log page for meal photos", { date });
   return {
     ok: true,
     pageId: createdId,
@@ -1210,9 +1174,13 @@ const runMealPhotos = async (
 ): Promise<MealPhotoRunResult> => {
   const now = new Date();
   const { targetDate, windowStartJst, windowEndJst } =
-    getMealPhotoWindowByExecutionDateJst(requestedDate);
+    mealWindow(requestedDate ?? formatJstDate(now));
+  if (!validPolicy(env) || (env.PFC_MODE === "LIVE" && (!env.DAILY_LOG_DB_ID ||
+      env.DAILY_LOG_DB_ID.replaceAll("-", "") === env.HEALTH_DB_ID?.replaceAll("-", "")))) {
+    return { ok: false, error: "Invalid meal policy or Daily Log configuration" };
+  }
   // LOG: Date calculation with requestId
-  console.log("MEAL_PHOTOS_DATE_CALC", {
+  safeJobLog("MEAL_PHOTOS_DATE_CALC", {
     requestId: currentRequestId,
     now: now.toISOString(),
     execution_date: requestedDate?.trim() || formatJstDate(now),
@@ -1234,7 +1202,7 @@ const runMealPhotos = async (
     };
   }
 
-  let schemaCheck: { ok: true } | MealPhotoRunResult;
+  let schemaCheck: { ok: true } | MealPhotoFailure;
   try {
     schemaCheck = await validateDailyLogSchema(env);
   } catch (error) {
@@ -1258,12 +1226,23 @@ const runMealPhotos = async (
     };
   }
 
-  const listResult = await listDropboxFiles(env);
-  if (!listResult.ok) {
-    return listResult;
+  const configured = getMealPhotosFolderPath(env)!;
+  // On January 1, the preceding 05:00–05:00 interval spans two calendar folders.
+  const years = new Set([targetDate.slice(0, 4), formatJstDate(windowEndJst).slice(0, 4)]);
+  const folders = env.PFC_MODE === "LIVE" && /^\/20\d\d_meal$/.test(configured)
+    ? Array.from(years, year => "/" + year + "_meal") : [configured];
+  const files: DropboxFileEntry[] = [];
+  for (const path of folders) {
+    const result = await listDropboxFiles({ ...env, MEAL_PHOTOS_FOLDER_PATH: path });
+    if (!result.ok) {
+      if (folders.length > 1 && result.status === 409 &&
+          getDropboxErrorSummary(result.detail ?? "")?.startsWith("path/not_found/") && path !== folders[0]) continue;
+      return result;
+    }
+    files.push(...result.files);
   }
 
-  const targetFiles = listResult.files.filter((entry) => {
+  const targetFiles = files.filter((entry) => {
     if (!isImageFile(entry.name)) {
       return false;
     }
@@ -1274,10 +1253,10 @@ const runMealPhotos = async (
     return modifiedAtUtc >= windowStartJst && modifiedAtUtc < windowEndJst;
   });
 
-  console.log("MEAL_PHOTOS_COUNT", {
+  safeJobLog("MEAL_PHOTOS_COUNT", {
     requestId: currentRequestId,
     targetDate,
-    totalDropboxFiles: listResult.files.length,
+    totalDropboxFiles: files.length,
     targetFiles: targetFiles.length,
   });
 
@@ -1339,7 +1318,7 @@ const runMealPhotos = async (
   const firstCandidateKeys =
     targetFiles.length > 0 ? buildDropboxCandidateKeys(targetFiles[0]) : { fileId: null, path: null };
 
-  console.log("MEAL_PHOTOS_DEDUP_DIAGNOSTICS", {
+  safeJobLog("MEAL_PHOTOS_DEDUP_DIAGNOSTICS", {
     requestId: currentRequestId,
     notionMealPhotosType: existingState.mealPhotosType,
     notionMealPhotosFileCount: existingFiles.length,
@@ -1361,6 +1340,20 @@ const runMealPhotos = async (
       }
       skipped += 1;
       existingState.skippedReasonCounts[skipReason] += 1;
+      continue;
+    }
+
+    if (env.PFC_MODE === "LIVE") {
+      const name = await privatePhotoName(entry.id);
+      if (existingFiles.some(file => file.name === name) || newFiles.some(file => file.name === name)) {
+        skipped += 1;
+        continue;
+      }
+      try {
+        newFiles.push(await attachPrivatePhoto(env, await getDropboxAccessToken(env), entry, name));
+      } catch {
+        return { ok: false, error: "Private meal photo upload failed", code: "private_attachment_failed" };
+      }
       continue;
     }
 
@@ -1393,10 +1386,10 @@ const runMealPhotos = async (
   }
   existingFiles.push(...newFiles);
 
-  console.log("MEAL_PHOTOS_DEDUP_SUMMARY", {
+  safeJobLog("MEAL_PHOTOS_DEDUP_SUMMARY", {
     requestId: currentRequestId,
     targetDate,
-    dropboxTotalCount: listResult.files.length,
+    dropboxTotalCount: files.length,
     targetDateCount: targetFiles.length,
     notionExistingCount: existingFiles.length,
     mealPhotosExistingFileCount,
@@ -1406,7 +1399,7 @@ const runMealPhotos = async (
     skippedReasons: existingState.skippedReasonCounts,
     firstComputedSkipReason,
   });
-  console.log("MEAL_PHOTOS_CANONICAL_DIAGNOSTICS", {
+  safeJobLog("MEAL_PHOTOS_CANONICAL_DIAGNOSTICS", {
     requestId: currentRequestId,
     target_date: targetDate,
     canonical_page_id: pageResult.canonicalPageId,
@@ -1445,7 +1438,7 @@ const runMealPhotos = async (
   }
   const action = newFiles.length === 0 && pageResult.mergedDuplicateMealPhotosCount > 0 ? "merged_duplicates" : "added";
 
-  console.log("NOTION_APPEND_START", {
+  safeJobLog("NOTION_APPEND_START", {
     requestId: currentRequestId,
     pageId: pageResult.pageId,
     appendCount: newFiles.length,
@@ -1455,6 +1448,7 @@ const runMealPhotos = async (
     `https://api.notion.com/v1/pages/${pageResult.pageId}`,
     {
       method: "PATCH",
+      ...(env.PFC_MODE === "LIVE" ? { headers: { "Notion-Version": "2025-09-03" } } : {}),
       body: JSON.stringify({
         properties: {
           [resolveMealPhotoProps(env).mealPhotosProp]: {
@@ -1466,7 +1460,7 @@ const runMealPhotos = async (
     env.NOTION_TOKEN,
   );
 
-  console.log("NOTION_APPEND_END", {
+  safeJobLog("NOTION_APPEND_END", {
     requestId: currentRequestId,
     pageId: pageResult.pageId,
     addedCount: newFiles.length,
@@ -1559,7 +1553,7 @@ const handleMealPhotosRun = async (
   const requestId = crypto.randomUUID();
   currentRequestId = requestId;
   // LOG: Request start with requestId
-  console.log("MEAL_PHOTOS_START", {
+  safeJobLog("MEAL_PHOTOS_START", {
     requestId,
     method: request.method,
     path: new URL(request.url).pathname,
@@ -1576,34 +1570,26 @@ const handleMealPhotosRun = async (
 
   let requestedDate: string | undefined;
   try {
-    if (request.headers.get("Content-Type")?.includes("application/json")) {
-      const body = (await request.json()) as { date?: string };
-      // LOG: Request JSON body with requestId
-      console.log("MEAL_PHOTOS_REQUEST_BODY", {
-        requestId,
-        body: { hasDate: typeof body?.date === "string", date: body?.date ?? null },
-      });
-      if (typeof body?.date === "string" && body.date.trim()) {
-        requestedDate = body.date.trim();
-      }
-    }
-  } catch (error) {
-    return jsonResponse({ ok: false, error: "Invalid JSON", requestId }, 400);
+    const raw = await request.text();
+    if (raw.length > 2048) return jsonResponse({ ok: false, error: "Request too large", requestId }, 413);
+    requestedDate = executionDay(JSON.parse(raw || "{}"));
+  } catch {
+    return jsonResponse({ ok: false, error: "Invalid request or execution date", requestId }, 400);
   }
 
   try {
     const result = await runMealPhotos(env, requestedDate);
     if (!result.ok) {
-      console.error("MEAL_PHOTOS_ERROR", {
+      safeJobLog("MEAL_PHOTOS_ERROR", {
         requestId,
         error: result.error,
         code: result.code,
         status: result.status,
         date: result.date,
       });
-      return jsonResponse({ ...result, requestId }, 502);
+      return jsonResponse({ ...result, detail: undefined, requestId }, 502);
     }
-    console.log("MEAL_PHOTOS_DONE", {
+    safeJobLog("MEAL_PHOTOS_DONE", {
       requestId,
       date: result.date,
       action: result.action,
@@ -1613,12 +1599,12 @@ const handleMealPhotosRun = async (
     return jsonResponse({ ...result, requestId }, 200);
   } catch (error) {
     // LOG: Catch block with requestId
-    console.error("MEAL_PHOTOS_ERROR", {
+    safeJobLog("MEAL_PHOTOS_ERROR", {
       requestId,
       message: error instanceof Error ? error.message : String(error),
       stack: error instanceof Error ? error.stack : undefined,
     });
-    console.error("Meal photos run crashed", error);
+    safeJobLog("Meal photos run crashed");
     return jsonResponse({ ok: false, error: "Internal Server Error", requestId }, 500);
   }
 };
