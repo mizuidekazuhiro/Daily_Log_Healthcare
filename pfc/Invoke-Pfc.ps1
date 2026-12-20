@@ -10,7 +10,7 @@ function Invoke-MealPfc {
     $source = Assert-PrivateDirectory $Secrets
     $names = @('PFC_NOTION_TOKEN','PFC_DROPBOX_ID','PFC_DROPBOX_SECRET','PFC_DROPBOX_REFRESH')
     if ($pfc.mode -eq 'LIVE') { $names += 'PFC_SYNC_TOKEN' }
-    if ($pfc.paid -eq $true) { $names += 'PFC_OPENAI_KEY' }
+    if ($pfc.mode -eq 'SHADOW') { $names = @('PFC_NOTION_TOKEN','PFC_TEST_DROPBOX_ID','PFC_TEST_DROPBOX_SECRET','PFC_TEST_DROPBOX_REFRESH') }
     $proc = New-Object Diagnostics.Process
     try {
         $info = $proc.StartInfo

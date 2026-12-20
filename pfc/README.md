@@ -6,7 +6,7 @@
 
 既存の Windows 写真ジョブが毎朝 05:21 JST に PowerShell → Node → Health Worker の順で前日の写真を Daily Log に添付する。日時指定は date と execution_date が共に実行日。両方の値が異なる場合、不正日、target_date 指定を拒否する。対象範囲は前日 05:00 以上、実行日 05:00 未満。旧添付は Dropbox の server_modified 基準。LIVE の写真は Dropbox から上限付き JPEG プレビューを取り、メタデータを落とし Notion 内部ファイルにする。プレビュー不能時は公開共有に切り替えない。OFF/SHADOW の既存添付処理には、従来の共有リンク作成経路が残る。今回そこへ実写真は渡していない。
 
-Windows 側は同じ起動の末尾で Python を一度だけ実行する。Worker の添付ジョブは再起動しない。既存の状態確認、手動日付、再実行、DryRun では PFC は起動しない。通常の応答エラーなら添付と独立して動くが、ラッパー起動失敗や強制終了時は次の正常起動まで遅れる。別途 Dropbox の読み取り専用 cursor で差分を取得し、初回起動時刻より前の受信分は解析対象外。年初45日間は前年度フォルダも確認する。受信日と食事日が違っても撮影時刻、端末更新、受信の順で集計。オフセットなしの EXIF は JST とする。05:00 は新しい食事日。新着の登録は次回起動時。即時化は別途、既存の起動条件を差分通知などに変更する承認と検証が必要。
+Windows 側は同じ起動の末尾で Python を一度だけ実行する。Worker の添付ジョブは再起動しない。既存の状態確認、手動日付、再実行、DryRun では PFC は起動しない。通常の応答エラーなら添付と独立して動くが、ラッパー起動失敗や強制終了時は次の正常起動まで遅れる。別途 Dropbox の読み取り専用 cursor で差分を取得し、初回起動時刻より前の受信分は解析対象外。LIVE だけは年初45日間に前年度フォルダも確認する。受信日と食事日が違っても撮影時刻、端末更新、受信の順で集計。オフセットなしの EXIF は JST とする。05:00 は新しい食事日。新着の登録は次回起動時。即時化は別途、既存の起動条件を差分通知などに変更する承認と検証が必要。
 
 ## 配備候補を組み立てる手順
 
@@ -23,7 +23,7 @@ npx --yes --package typescript tsc --noEmit --strict --allowJs --allowImportingT
 ```
 
 3. 日記は [連携PR](https://github.com/mizuidekazuhiro/notion-diary-automation/pull/372) の Worker と Windows Python 変更を一緒に確認する。Windows 独自のメール履歴・睡眠再読取差分を保持。切替日以降のみ通常取込の栄養上書きを止める。既存のAPP_USAGE集計、学習、睡眠、体重、Source、サプリ、運動、支出は PFC の書込対象外。
-4. PowerShell の実行ユーザー専用 ACL を持つ既存 state の外部設定 pfc.json に config.example.json を複製する。python は専用仮想環境の python.exe の絶対パス。既存 secrets の同一アカウント DPAPI SecureString ファイルを利用し、名前は PFC_NOTION_TOKEN、PFC_DROPBOX_ID、PFC_DROPBOX_SECRET、PFC_DROPBOX_REFRESH、課金時だけ PFC_OPENAI_KEY、LIVE のみ PFC_SYNC_TOKEN に .clixml を付ける。アプリ専用の Dropbox 読取権限に限定する。Notion は親と対象DBのみを共有し、読取・挿入・更新を付与する。試験用と本番用を分離。キー、ローカル設定、台帳、写真をリポジトリへコピーしない。CLI 用は対応する環境変数を安全なランチャーから渡す。Notion API は 2025-09-03。
+4. PowerShell の実行ユーザー専用 ACL を持つ既存 state の外部設定 pfc.json に config.example.json を複製する。python は専用仮想環境の python.exe の絶対パス。既存 secrets の同一アカウント DPAPI SecureString ファイルを利用し、名前は PFC_NOTION_TOKEN、LIVE 専用の PFC_DROPBOX_ID、PFC_DROPBOX_SECRET、PFC_DROPBOX_REFRESH、PFC_SYNC_TOKEN、SHADOW 専用の PFC_TEST_DROPBOX_ID、PFC_TEST_DROPBOX_SECRET、PFC_TEST_DROPBOX_REFRESH に .clixml を付ける。アプリ専用の Dropbox 読取権限に限定する。Notion は親と対象DBのみを共有し、読取・挿入・更新を付与する。試験用と本番用を分離。キー、ローカル設定、台帳、写真をリポジトリへコピーしない。CLI 用は対応する環境変数を安全なランチャーから渡す。Notion API は 2025-09-03。
 5. 通常のモック試験は Python 3.13、Node 24 で行う。次の最初の4コマンドはリポジトリ直下で実行できる。init 以降は承認された隔離ディレクトリと試験環境だけで実施する。設定なしの run は使わない。
 
 ```powershell
@@ -51,15 +51,51 @@ init は初回一度だけ。migrate は通常差分表示のみ。明示した 
 
 start_at はオフセット付き日時、cutover は JST 食事日 YYYY-MM-DD。worker 側 PFC_MODE と PFC_CUTOVER_DATE も両リポジトリで揃える。LIVE の diary_origin は日記 Worker の HTTPS オリジンのみ。専用 PFC_SYNC_TOKEN は32文字以上で他の鍵から独立させる。日記側 PFC_HEALTH_DATA_SOURCE_ID と PFC_DAILY_DATA_SOURCE_ID および既存DB設定を事前確認。Health の4値を再読込後に限り日記 Worker の /execute/api/daily_log/sync_meal_pfc へ送る。日記が未作成、対象日複数、旧値不一致の場合はその日のみ保留。最後の除外は当処理の旧値と一致する場合だけクリア。同期にメール送信は含めない。LIVE の既送信日は他の理由による更新版も抑止する。
 
-1. trial=true、paid=true、SHADOW、test に限り、明示的に外部送信を許可した試料を1枚だけ下記で検証する。通常 run はこの設定で有料取込を拒否する。実際の試料がなければ実行しない。顔、レシート、個人情報のある画像は対象外。EXIF 除去では画像に写り込んだ個人情報は隠れない。
+### 無課金での準備
+
+通常の `run` は両モードとも paid=false 専用。API キーは渡さない。trial=false にしても新規課金はできない。AI が必要な未処理IDはローカル台帳で待機し、同じ画像の試験結果が後で得られた場合に限って SHADOW で無課金再開する。LIVE に試験結果は渡さない。
 
 ```powershell
-python pfc/job.py trial --config $settings --approved-fixture $approved
+python pfc/job.py rehearse
+python -m unittest discover -s pfc -v
 ```
 
-2. 7日間の並行試験は専用テスト Dropbox と2つの [TEST] DB を使う。trial=false への移行と通常課金は別途承認後のみ。移行時にも同じ PC、同一台帳を使用。1日目は既存分0件と新着、2日目は複数品と倍率、3日目は表示とマスター、4日目は再送・途中失敗、5日目は遅着と日付移動、6日目は最終除外と上限、7日目は合計と日記の契約試験を確認する。毎日、実行者・追加数・保留理由・未精算・正解付き試料の誤差・既存の配信件数を記録する。既存本番行の変更、二重課金、重複明細、未説明の差があれば移行を保留。7日実績は未取得。
-3. 承認後の切替は試験と異なる2DB、environment=production、LIVE、新しい開始日を使用。正しい Health が見えなければ停止。Windows 台帳の識別情報が変わる移設・設定変更では勝手に再初期化しない。既存 iPhone 自動保存先と外部送信可否も先に確認する。
-4. Widget は Health Worker に PFC_READ_TOKEN（別の32文字以上のランダム値）と PFC_LOG_SOURCE（Meal Log のデータソースID）を設定。Scriptable の Keychain に mealOrigin と mealRead を保管し Scriptable.js を利用。GET /api/meal-pfc/today は JST 5時境界で最新の確定同期スナップショットだけを返す。目標なし。100行超、更新途中、件数・時刻不整合では確認中。表示から AI を呼ばない。
+一時領域の合成画像、模擬Dropbox・Notion・AIだけで実行する。初回空振り、04:59と05:00、複数品、再送、429による中断、再起動、倍率編集、タイムアウトと翌日の未精算停止、0訂正を含む。simulated_days=7、observed_days=0。mock_unsettled は障害注入件数。実費・本番記録には加えない。
+
+### 許可済みの試料だけを単発で評価
+
+- 実行者専用の保護された同一ディレクトリに設定と meal.sqlite3、meal.armed を保管。旧台帳があればそのまま使う。新規時だけ init。PC共有の Windows ProgramData 下 DailyLogHealthcare/state は事前に実行者・SYSTEM だけが変更できるように管理する。bind-billing は paid=false の状態でこの台帳を一度だけ登録する。既存の pfc-billing.json は置換不可。新しい台帳やコピー、別ユーザーで課金を再開しない。有料予約ごとに台帳と登録ファイルの照合値を同時期に更新する。片方だけを古い版へ戻した場合や更新途中の障害では新規課金を止める。両方が同じ時点へ戻る場合は検出できないため復元時には請求との突合が必要。保存済みの未精算は自動解除しない。PC移設、バックアップ復元、登録中断時は証跡と請求を照合し、解決するまで課金を止める。
+- `$settings` は SHADOW、test、trial=true、paid=false。単発専用の `$trialSettings` は同じフォルダで paid=true だけ変更し、通常運転に渡さない。承認済みキーを単発プロセスの PFC_OPENAI_KEY にだけ渡す。月上限500円以内、全月合算で30円以内。設定で下げられる。旧版の trial=false の費用も保守的に含める。料金の再確認と上限検証を先に行う。
+- 本人が外部送信を許可した個人情報のない試料に限定。顔や伝票の写り込みは EXIF 除去で消えない。正解ファイルは truth.example.json をGit外に複製。image-id で得た内容ハッシュ、allow_external、kind と料理別の摂取量・根拠・摂取4値を入力。未知の栄養値は null、実測ゼロは 0。分量不明なら amount=null。aliases、brand、spec、country、version、stage は必要時に指定。master_id は期待するマスター行ID、明示的な null は不一致を期待、未指定は採点外。
+- 重量確定・表示なしは weighed。文字読取りは label とし、正解行に例として `"label_basis":100,"label":{"Kcal":200}` を追記する。150g完食なら摂取正解は300。文字の一致と最終値の一致を分ける。非食品は non_food と空配列。正解なしは functional と truth=null で保存済み応答の機能試験だけ可能。値のないデザートは精度の分母に入れない。正解は推論リクエストに含めない。
+
+```powershell
+python pfc/job.py bind-billing --config $settings
+python pfc/job.py image-id --approved-fixture $approved
+python pfc/job.py trial --config $trialSettings --approved-fixture $approved --truth $truth
+python pfc/job.py evaluate --config $settings --truth $truth --with-test-masters
+python pfc/job.py evaluate --config $settings --image-id $imageId
+python pfc/job.py status --config $settings
+```
+
+evaluate は保存済み応答を再利用。--with-test-masters の場合だけ TEST のマスターを読み、現時点の値で再計算する。過去明細は更新しない。既定はマスターなしのローカル計算。旧形式を調べる場合は --legacy で由来未確認として評価のみ。AI単体は提供全量の表示または推定、最終値は倍率とマスター反映後。料理の対応は正規化した名前と指定された商品条件で判定。複数候補は未一致。料理順の番号、取りこぼし、余分な検出、マスター誤一致、根拠、量、kcal絶対誤差、PFCの符号付きg差、項目別の有効件数と平均絶対誤差を返す。正解0では割合を出さない。1枚は1試料の結果に限る。
+
+### 実7日間の開始条件と運転
+
+試験Dropboxの認可範囲・専用接続は未確認。実際の起動は別途承認後。専用アプリフォルダの読取接続を優先する。SHADOW は非共有の `/pfc_shadow_test` 直下だけを許可。test_folder_id に照合済みのフォルダIDを設定する。実行前にアプリとアカウント、対象フォルダ、TEST親・2DB・データソースを確認する。LIVE は test_folder_id が空で `/{year}_meal` だけ。対象変更時の target_changed、カーソル失効は自動で上書き・走査しない。旧状態を残して差異を照合する。
+
+朝タスクに組み込まず、試験専用環境で `python pfc/job.py run --config $settings` を実行する。初回成功後に許可済み試料を追加する。初回は最新カーソルだけを取得し、それ以前に置いた写真は対象外。専用ID shadow-v2- と台帳の作成証跡で識別し、既存2組・ビュー・列を触らない。事前に単発試験した同じバイト列、または本人登録の完全一致で試験可能。未解析写真を通常運転で有料送信する機能はない。
+
+実日の各回で status の last_run と台帳内の実行履歴を確認。JST時刻、新着・再送・作成数、未処理理由、today の当日費用と charges の累計・未精算、本番書込試行数を記録する。1日目は新着なし、2日目は複数品、3日目は倍率、4日目は再送、5日目は日付移動、6日目は除外、7日目は再起動後の再集計を確認する。障害注入はモック限定。上限・未精算・接続先不一致・本番書込み・重複の有無を日ごとに確認し、異常時は切替保留。定時7日間の実績はまだない。
+
+### 照合と切替の制約
+
+料理名・別名は全半角、英字大小、余白を正規化。人前と食、グラムとg、調理済みと調理後など同義だけを扱う。個数から重量は作らない。分量や取り分の不確かさは暫定として加算。不正構造・非食品・撮り直し候補・未精算は別扱い。参考写真の類似検索は未実装。完全一致ID以外の撮り直しは料理識別が必要。全マスター画像は送らない。
+
+現物表示は画像の文字、公式マスターは同一商品・規格・国・版の既存値。Web検索は既定無効で実プロバイダーは接続しない。official.py は1写真1回・0円のモック契約だけ。既知ドメイン、商品、単位、基準量、確認日、URLを検査し、ヒット7日、該当なし1日。材料だけの記事は推定のまま。実検索には上限保証・費用予約・再承認が必要。
+
+1. 承認後の切替は試験と異なる2DB、environment=production、LIVE、新しい開始日を使用。正しい Health が見えなければ停止。Windows 台帳の識別情報が変わる移設・設定変更では勝手に再初期化しない。既存 iPhone 自動保存先と外部送信可否も先に確認する。
+2. Widget は Health Worker に PFC_READ_TOKEN（別の32文字以上のランダム値）と PFC_LOG_SOURCE（Meal Log のデータソースID）を設定。Scriptable の Keychain に mealOrigin と mealRead を保管し Scriptable.js を利用。GET /api/meal-pfc/today は JST 5時境界で最新の確定同期スナップショットだけを返す。目標なし。100行超、更新途中、件数・時刻不整合では確認中。表示から AI を呼ばない。
 
 ## 料金と監視
 
@@ -73,7 +109,7 @@ python pfc/job.py trial --config $settings --approved-fixture $approved
 |マスター50%、検索0%、全写真で識別1回の保守的概算|1枚0.269円、90枚24.21円、150枚40.35円|
 |1回最大予約|0.90112円。月500円、初回試験累計30円は引下げのみ|
 
-status の months は JST 月、予約行数、精算済み・未精算の各マイクロ円。SQLite は事前予約・費用・解析結果・水位を保存する。画像の BLOB は登録まで。未精算を自動再送せず、月末3分は新規予約を止める。前月受信分は通常の朝実行を含む26時間までの初回のみ、過去の予算保留は繰り越さない。料金不備・上限時も確定済みや完全一致は無課金。保留行の確認は必須承認フローではない。API 429は次回に読み直し、応答不明の POST は ID 再照合で見つからなければ保留。ページ作成の応答不明、未精算、重複日、差異は自動でリセットしない。単一PC、単一台帳が前提。別PC実行、Notion同時編集、送信直後の障害には分散トランザクション保証がない。
+status の months は JST 月、予約行数、精算済み・未精算の各マイクロ円。精算済みは usage に安全余裕を入れた換算額で、請求書の実費とは区別する。費用表の障害時は不明を0にせず、保存可能な未処理IDと無課金の完全一致だけ継続。台帳全体の破損時は処理を止めて復旧する。SQLite は事前予約・費用・解析結果・水位を保存する。画像の BLOB は登録まで。未精算を自動再送せず、月末3分は新規予約を止める。前月受信分は通常の朝実行を含む26時間までの初回のみ、過去の予算保留は繰り越さない。料金不備・上限時も確定済みや完全一致は無課金。保留行の確認は必須承認フローではない。API 429は次回に読み直し、応答不明の POST は ID 再照合で見つからなければ保留。ページ作成の応答不明、未精算、重複日、差異は自動でリセットしない。単一PC、単一台帳が前提。別PC実行、Notion同時編集、送信直後の障害には分散トランザクション保証がない。
 
 ## 切戻し
 

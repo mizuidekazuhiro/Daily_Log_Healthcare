@@ -22,6 +22,7 @@ CFG.update(
     cutover="2026-12-25",
     start_at="2026-12-25T00:00:00+09:00",
     paid=True,
+    folder="/{year}_meal",
 )
 
 
@@ -121,9 +122,16 @@ class Box:
             raw,
         )
 
+    def baseline(self, path):
+        return str(len(self.files))
+
     def page(self, path, cursor):
         self.pages += 1
-        e = [x for x, b in self.files.values() if path[1:5] == x["server_modified"][:4]]
+        e = [
+            dict(x, path_lower=x.get("path_lower", path + "/" + x["name"]))
+            for x, b in self.files.values()
+            if path == "/pfc_shadow_test" or path[1:5] == x["server_modified"][:4]
+        ]
         start = int(cursor or 0)
         return {
             "entries": e[start : start + 1],
@@ -211,7 +219,7 @@ class Test(unittest.TestCase):
         self.cfg = copy.deepcopy(CFG)
         self.box = Box()
         self.p = Pipeline(self.j, self.cfg, self.n, lambda: T, self.n.send, self.n.api)
-        self.j.set("LIVE:armed", CFG["start_at"])
+        self.j.set("mock:LIVE:armed", CFG["start_at"])
         self.box.add()
 
     def test_acceptance(self):
@@ -236,20 +244,31 @@ class Test(unittest.TestCase):
         cfg = self.cfg
         limit = cost(cfg["pricing"], 8192, 2048) / 1e6
         cfg["monthly_yen"] = limit
-        self.j.reserve("a", cfg, T)
+        self.j.reserve("mock:a", cfg, T)
         with self.assertRaises(Hold):
-            self.j.reserve("a", cfg, T)
+            self.j.reserve("mock:a", cfg, T)
         with self.assertRaises(Hold):
-            self.j.reserve("b", cfg, T)
+            self.j.reserve("mock:b", cfg, T)
         cfg["pricing"]["as_of"] = "2027-02-01"
-        self.j.reserve("b", cfg, T.replace(month=2))
+        with self.assertRaisesRegex(Hold, "unsettled"):
+            self.j.reserve("mock:b", cfg, T.replace(month=2))
+        with self.j.db:
+            self.j.db.execute("update costs set paid=reserved")
+        cfg["pricing"]["as_of"] = "2027-01-01"
+        with self.assertRaisesRegex(Hold, "budget"):
+            self.j.reserve("mock:b", cfg, T)
+        cfg["pricing"]["as_of"] = "2027-02-01"
+        self.j.reserve("mock:b", cfg, T.replace(month=2))
+        with self.j.db:
+            self.j.db.execute("update costs set paid=reserved")
+        cfg["monthly_yen"] = 500
         cfg["trial_yen"] = limit
         with self.assertRaises(Hold):
-            self.j.reserve("c", cfg, T.replace(month=2))
+            self.j.reserve("mock:c", cfg, T.replace(month=2))
         cfg["trial_yen"] = 30
         cfg["pricing"]["margin"] = 0
         with self.assertRaises(Hold):
-            self.j.reserve("d", cfg, T.replace(month=2))
+            self.j.reserve("mock:d", cfg, T.replace(month=2))
 
     def test_timeout(self):
         count = []
@@ -270,9 +289,9 @@ class Test(unittest.TestCase):
             self.fail()
         second = Journal(self.path)
         self.addCleanup(second.db.close)
-        self.j.reserve("x", self.cfg, T)
+        self.j.reserve("mock:x", self.cfg, T)
         with self.assertRaises(Hold):
-            second.reserve("x", self.cfg, T)
+            second.reserve("mock:x", self.cfg, T)
 
     def test_partial(self):
         self.n.fail = True
@@ -344,7 +363,7 @@ class Test(unittest.TestCase):
             "出典URL": "https://example.org/p",
             "国": "JP",
             "版": "1",
-            "確認日": DAY,
+            "確認日": "2020-01-01",
         }
         d.update(brand="A", country="JP", version="1", spec="小")
         self.assertIsNone(resolve(d, [m], ["example.org"])["Master"])
@@ -383,13 +402,18 @@ class Test(unittest.TestCase):
         self.cfg.update(mode="OFF")
         self.assertFalse(self.p.run(self.box))
         self.assertFalse(self.box.pages)
-        self.cfg.update(mode="SHADOW", environment="test")
-        self.j.set("SHADOW:armed", CFG["start_at"])
+        self.cfg.update(
+            mode="SHADOW",
+            environment="test",
+            folder="/pfc_shadow_test",
+            test_folder_id="id:test",
+        )
+        self.j.set("mock:SHADOW:cursor/pfc_shadow_test", "0")
         self.p = Pipeline(self.j, self.cfg, self.n, lambda: T, self.n.send, self.n.api)
         self.assertFalse(self.p.run(self.box))
         self.assertFalse(self.n.healths or self.n.daily)
         self.assertEqual(
-            self.j.get("SHADOW:sync:" + DAY)["report"]["values"]["Kcal"], 625
+            self.j.get("mock:SHADOW:sync:" + DAY)["report"]["values"]["Kcal"], 625
         )
 
     def test_free_match(self):
@@ -408,7 +432,12 @@ class Test(unittest.TestCase):
     def test_baseline(self):
         box = Box()
         box.add("old", T - timedelta(days=1))
-        self.cfg["mode"] = "SHADOW"
+        self.cfg.update(
+            mode="SHADOW",
+            environment="test",
+            folder="/pfc_shadow_test",
+            test_folder_id="id:test",
+        )
         collect(self.j, box, self.cfg, T)
         self.assertFalse(box.reads)
         self.assertFalse(self.n.calls)

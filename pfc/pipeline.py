@@ -7,16 +7,20 @@ from urllib.parse import urlsplit
 
 from domain import (
     KEYS,
+    MAX,
     STATES,
+    UNITS,
     Hold,
     date_for,
+    num,
     prepare,
     require,
     resolve,
     timestamp,
     total,
+    unit,
 )
-from intake import Dropbox, ai, collect, dump, now, request
+from intake import Dropbox, collect, dump, guard_source, now, request
 from notion import Notion, equals
 
 
@@ -42,8 +46,21 @@ def diary(c, day, values, previous):
     require(res["ok"] is True and res["values"] == values, "diary_mismatch")
 
 
+def classify_dishes(dishes, masters, hosts, lookup=None):
+    rows = []
+    for d in dishes:
+        try:
+            row = resolve(d, masters, hosts, lookup)
+        except (Hold, KeyError, TypeError, ValueError):
+            # A malformed master must not discard valid estimates or sibling dishes.
+            row = resolve(d, [], [])
+            row.update(状態="暫定", 理由="invalid_master")
+        rows.append(row)
+    return rows
+
+
 class Pipeline:
-    def __init__(self, j, c, n=None, clock=now, send=diary, infer=ai):
+    def __init__(self, j, c, n=None, clock=now, send=diary, infer=None):
         self.j, self.c, self.n, self.clock, self.send, self.api = (
             j,
             c,
@@ -52,7 +69,13 @@ class Pipeline:
             send,
             infer,
         )
-        self.ns = c["mode"] + ":"
+        self.ns = ("mock:" if infer else "") + c["mode"] + ":"
+        self.stats = {}
+        if infer:
+            require(
+                n is not None and not isinstance(n, Notion) and send is not diary,
+                "mock_only",
+            )
         self.masters = None
 
     def key(self, k):
@@ -73,38 +96,40 @@ class Pipeline:
         ]
         if len(exact) == 1:
             m = exact[0]
-            require(all(m[k] is not None for k in KEYS), "missing_master_values")
-            from domain import MAX, UNITS, num
-
-            require(m["単位"] in UNITS, "unit")
-            num(m["基準量"], positive=True)
-            return [
-                {
-                    "料理名": m["料理名"],
-                    "倍率": 1,
-                    "状態": "採用",
-                    "根拠": "本人・完全一致",
-                    "Master": m["id"],
-                    "分量": str(m["基準量"]) + m["単位"],
-                    **{"基準" + k: num(m[k], MAX[k]) for k in KEYS},
-                }
-            ]
-        if not self.j.db.execute("select 1 from costs where id=?", (h,)).fetchone():
-            arrival = timestamp(meta["server_modified"])
-            require(
-                arrival.astimezone(self.clock().tzinfo).strftime("%Y%m")
-                == self.clock().strftime("%Y%m")
-                or self.clock() - arrival <= timedelta(hours=26),
-                "prior_month",
-            )
-            require(self.api is not ai or os.getenv("PFC_OPENAI_KEY"), "no_key")
-        dishes = self.j.infer(h, image, self.c, self.api, self.clock)
-        return [resolve(d, self.masters, self.c["official_hosts"]) for d in dishes]
+            try:
+                require(unit(m["単位"]) in UNITS, "unit")
+                num(m["基準量"], positive=True)
+                return [
+                    {
+                        "料理名": m["料理名"],
+                        "倍率": 1,
+                        "状態": "採用",
+                        "根拠": "本人・完全一致",
+                        "Master": m["id"],
+                        "分量": str(m["基準量"]) + m["単位"],
+                        **{"基準" + k: num(m[k], MAX[k]) for k in KEYS},
+                    }
+                ]
+            except (Hold, KeyError, TypeError):
+                pass
+        if self.api is not None:
+            dishes = self.j.infer(h, image, self.c, self.api, self.clock)
+        else:
+            require(self.c["mode"] == "SHADOW", "disabled")
+            dishes = self.j.cached("trial:" + h)
+            require(dishes is not None, self.j.get("blocked:" + h) or "awaiting_trial")
+        require(dishes, "non_food")
+        return classify_dishes(dishes, self.masters, self.c["official_hosts"])
 
     def ingest(self, h, meta, raw, stage, why):
         j = self.j
         cfg = self.c
+        photo_id = "shadow-v2-" + h if self.ns == "SHADOW:" else h
         frozen = j.get(self.key("snapshot:" + h))
+        require(
+            not frozen or all(line.get("写真ID") == photo_id for line in frozen),
+            "foreign_snapshot",
+        )
         if not frozen:
             when = timestamp(meta["server_modified"])
             basis = "server_modified"
@@ -133,19 +158,43 @@ class Pipeline:
                 )
             except (Hold, KeyError, ValueError, TypeError) as exc:
                 code = reason(exc)
+                if code == "transport_unknown":
+                    j.mark(self.key(h), "waiting", "unsettled")
+                    return
+                if code == j.get("blocked:" + h) or code in (
+                    "awaiting_trial",
+                    "unsettled",
+                    "disabled",
+                    "ledger_invalid",
+                ):
+                    j.mark(self.key(h), "waiting", code)
+                    return
                 frozen = [
                     {
                         "料理名": "要確認",
                         "理由": code,
-                        "状態": "失敗" if code in ("decode", "range") else "保留",
+                        "状態": "除外"
+                        if code == "non_food"
+                        else (
+                            "失敗"
+                            if code
+                            in (
+                                "decode",
+                                "range",
+                                "invalid_response",
+                                "structure",
+                                "invalid",
+                            )
+                            else "保留"
+                        ),
                         "根拠": "未確定",
                     }
                 ]
             for i, item in enumerate(frozen):
                 item.update(
                     {
-                        "写真ID": h,
-                        "明細ID": h + "-" + str(i),
+                        "写真ID": photo_id,
+                        "明細ID": photo_id + "-" + str(i),
                         "明細数": len(frozen),
                         "食事日時": when.isoformat(),
                         "集計日": date_for(when),
@@ -158,12 +207,13 @@ class Pipeline:
                     }
                 )
             j.set(self.key("snapshot:" + h), frozen)
-        existing = self.n.records(equals("写真ID", "rich_text", h))
+        existing = self.n.records(equals("写真ID", "rich_text", photo_id))
         ids = {v["明細ID"] for v in existing}
         require(
             len(ids) == len(existing) and ids <= {v["明細ID"] for v in frozen},
             "unexpected_lines",
         )
+        require(all(j.get(self.key("posting:" + lid)) for lid in ids), "foreign_line")
         for line in frozen:
             lid = line["明細ID"]
             if lid in ids:
@@ -172,7 +222,10 @@ class Pipeline:
             require(not j.get(key), "creation_unknown")
             j.set(key, True)
             try:
+                if self.c["mode"] == "LIVE":
+                    self.stats["production_writes"] += 1
                 self.n.insert(line)
+                self.stats["inserted"] += 1
             except Hold as exc:
                 if str(exc) in (
                     "http_400",
@@ -183,13 +236,15 @@ class Pipeline:
                 ):
                     j.set(key, False)
                 raise
-        rows = self.n.records(equals("写真ID", "rich_text", h))
+        rows = self.n.records(equals("写真ID", "rich_text", photo_id))
         require(
             len(rows) == len(frozen)
             and {x["明細ID"] for x in rows} == {v["明細ID"] for v in frozen},
             "incomplete",
         )
-        j.set(self.key("complete:" + h), {row["明細ID"]: row["id"] for row in rows})
+        j.set(
+            self.key("complete:" + photo_id), {row["明細ID"]: row["id"] for row in rows}
+        )
         for row in rows:
             self.track(row)
         j.mark(self.key(h), "done", frozen[0].get("理由"))
@@ -278,6 +333,7 @@ class Pipeline:
                     raise Hold("health_write_unknown")
             require(current == state.get("health"), "health_conflict")
             if "sending" in state:
+                self.stats["production_writes"] += 1
                 self.send(self.c, day, state["sending"], state.get("daily"))
                 state["daily"] = state.pop("sending")
                 j.set(key, state)
@@ -285,6 +341,7 @@ class Pipeline:
                 state.update(pending=values)
                 j.set(key, state)
                 try:
+                    self.stats["production_writes"] += 1
                     self.n.write_health(health_id, day, values)
                 except Hold as exc:
                     if str(exc) == "http_429":
@@ -303,6 +360,7 @@ class Pipeline:
             if state.get("daily") != values:
                 state.update(sending=values)
                 j.set(key, state)
+                self.stats["production_writes"] += 1
                 self.send(self.c, day, values, state.get("daily"))
                 state["daily"] = state.pop("sending")
                 j.set(key, state)
@@ -326,10 +384,27 @@ class Pipeline:
                 }
             )
             for row in rows:
+                if self.c["mode"] == "LIVE":
+                    self.stats["production_writes"] += 1
                 self.n.annotate(row, health_id, stamp, snapshot)
             state.update(report=report, at=stamp)
             j.set(key, state)
         j.set(self.key("dirty:" + day), False)
+
+    def report(self, errors):
+        reasons = self.j.db.execute(
+            """select stage,reason,count(*) from photos where id like ?
+            and (stage!='done' or reason is not null) group by stage,reason""",
+            (self.ns + "%",),
+        ).fetchall()
+        return dict(
+            self.stats,
+            errors=errors,
+            reasons=reasons,
+            charges=self.j.charges(),
+            today=self.j.daily_charges(self.clock()),
+            simulated=self.api is not None,
+        )
 
     def run(self, box=None):
         cfg = self.c
@@ -339,9 +414,21 @@ class Pipeline:
             cfg["mode"] in ("SHADOW", "LIVE")
             and date.fromisoformat(cfg["cutover"]).isoformat() == cfg["cutover"]
         )
-        if not self.n:
-            self.n = Notion(cfg)
-        self.n.verify()
+        self.stats = {
+            "at": self.clock().isoformat(),
+            "arrivals": 0,
+            "duplicates": 0,
+            "new": 0,
+            "inserted": 0,
+            "production_writes": 0,
+        }
+        require(
+            self.ns == ("mock:" if self.api else "") + cfg["mode"] + ":",
+            "target_changed",
+        )
+        guard_source(cfg)
+        if not self.api:
+            require(cfg.get("paid") is False, "trial_cli_only")
         identity = [
             cfg[k]
             for k in (
@@ -354,14 +441,22 @@ class Pipeline:
                 "start_at",
             )
         ]
+        if cfg["mode"] == "SHADOW":
+            identity.extend([cfg["test_folder_id"], cfg["master_db"], cfg["log_db"]])
         target = self.key("target")
         require(self.j.get(target, identity) == identity, "target_changed")
-        self.j.set(target, identity)
-        errors = []
+        if not self.n:
+            self.n = Notion(cfg)
+        self.n.verify()
+        errors = [] if self.j.costs_available else ["ledger_invalid"]
         try:
-            collect(self.j, box or Dropbox(), cfg, self.clock())
+            source = box or Dropbox(cfg)
+            self.j.set(target, identity)
+            collect(self.j, source, cfg, self.clock(), self.stats, self.ns)
         except Exception as exc:  # noqa: BLE001 - continue corrections when Dropbox fails
             errors.append(reason(exc))
+            if cfg["mode"] == "SHADOW":
+                return errors
         pending = self.j.db.execute(
             "select id,meta,stage,reason from photos where stage!='done' and id like ? order by rowid",
             (self.ns + "%",),
@@ -371,7 +466,7 @@ class Pipeline:
                 raw = self.j.db.execute(
                     "select raw from photos where id=?", (id,)
                 ).fetchone()[0]
-                self.ingest(id.split(":")[1], json.loads(meta), raw, stage, why)
+                self.ingest(id.removeprefix(self.ns), json.loads(meta), raw, stage, why)
             except Exception as exc:  # noqa: BLE001 - isolate photos and suppress private payloads
                 errors.append(reason(exc))
                 if stage != "held":

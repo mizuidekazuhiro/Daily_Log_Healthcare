@@ -8,7 +8,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from domain import prepare, require
-from intake import Journal, ai, drop_hash, dump, now
+from evaluate import replay, validate_reference
+from intake import Journal, ai, drop_hash, dump, now, trial_guard
 from notion import Notion, log, master
 from pipeline import Pipeline, reason
 
@@ -28,15 +29,71 @@ def exclusive(path):
         yield
 
 
+def trial(j, cfg, fixture, ref):
+    trial_guard(cfg)
+    j.check_pin()
+    validate_reference(ref, paid=True)
+    require(
+        fixture and fixture.is_file() and fixture.stat().st_size <= 25 * 1024**2,
+        "fixture",
+    )
+    raw = fixture.read_bytes()
+    h = drop_hash(raw)
+    require(h == ref["image_id"], "wrong_fixture")
+    key = "trial:" + h
+    try:
+        cached = j.cached(key)
+        if cached is None:
+            require(os.getenv("PFC_OPENAI_KEY"), "no_key")
+            image, _, _ = prepare(raw, {"server_modified": now().isoformat()})
+            # Neither the reference, local paths nor anything from Notion enters the request.
+            cached = j.infer(key, image, cfg, ai)
+        else:
+            j.set("trial_replays:" + h, j.get("trial_replays:" + h, 0) + 1)
+    except Exception as exc:
+        j.set("blocked:" + h, reason(exc))
+        raise
+    j.set("blocked:" + h, None)
+    return {
+        "dishes": len(cached),
+        "charges": j.charges(),
+        "resends": j.get("trial_replays:" + h, 0),
+    }
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "action", choices=["run", "init", "schema", "migrate", "trial", "status"]
+        "action",
+        choices=[
+            "run",
+            "init",
+            "schema",
+            "migrate",
+            "trial",
+            "status",
+            "bind-billing",
+            "evaluate",
+            "image-id",
+            "rehearse",
+        ],
     )
     parser.add_argument("--config", type=Path)
     parser.add_argument("--apply-test-parent")
     parser.add_argument("--approved-fixture", type=Path)
+    parser.add_argument("--truth", type=Path)
+    parser.add_argument("--image-id")
+    parser.add_argument("--legacy", action="store_true")
+    parser.add_argument("--with-test-masters", action="store_true")
     opts = parser.parse_args()
+    if opts.action == "rehearse":
+        from rehearsal import week
+
+        print(dump(week()))
+        return 0
+    if opts.action == "image-id":
+        print(dump({"image_id": drop_hash(opts.approved_fixture.read_bytes())}))
+        return 0
     if opts.action == "schema":
         print(dump({"Meal Master": master(), "Meal Log": log("<master>", "<health>")}))
         return 0
@@ -63,7 +120,7 @@ def main():
             and db.with_suffix(".armed").is_file(),
             "ledger_missing",
         )
-        j = Journal(db)
+        j = Journal(db, free_only=opts.action == "run")
         try:
             require(
                 j.db.execute("pragma quick_check").fetchone() == ("ok",),
@@ -73,8 +130,11 @@ def main():
                 print(
                     dump(
                         {
+                            "charges": j.charges(),
+                            "today": j.daily_charges(now()),
+                            "last_run": j.get("last_run"),
                             "months": j.db.execute(
-                                "select month,count(*),sum(paid),sum(case when paid is null then reserved else 0 end) from costs group by month"
+                                "select month,count(*),sum(paid),sum(case when paid is null then reserved else 0 end) from costs where id not like 'mock:%' group by month"
                             ).fetchall(),
                             "photos": j.db.execute(
                                 "select stage,reason,count(*) from photos group by stage,reason"
@@ -84,25 +144,51 @@ def main():
                     )
                 )
                 return 0
-            if opts.action == "trial":
+            if opts.action in ("trial", "evaluate", "bind-billing"):
                 require(
                     cfg["mode"] == "SHADOW"
-                    and cfg["trial"] is True
                     and cfg["environment"] == "test"
-                    and opts.approved_fixture
-                    and os.getenv("PFC_OPENAI_KEY"),
+                    and cfg["trial"] is True,
                     "trial_guard",
                 )
-                raw = opts.approved_fixture.read_bytes()
-                image, _, _ = prepare(raw, {"server_modified": now().isoformat()})
-                print(dump({"dishes": len(j.infer(drop_hash(raw), image, cfg, ai))}))
+                if opts.action == "bind-billing":
+                    require(cfg["paid"] is False, "bind_offline")
+                    j.bind()
+                    print(dump(j.charges()))
+                    return 0
+                ref = (
+                    json.loads(opts.truth.read_text(encoding="utf-8-sig"))
+                    if opts.truth
+                    else {
+                        "image_id": opts.image_id,
+                        "kind": "functional",
+                        "allow_external": False,
+                        "truth": None,
+                    }
+                )
+                if opts.action == "trial":
+                    print(dump(trial(j, cfg, opts.approved_fixture, ref)))
+                    return 0
+                masters = []
+                if opts.with_test_masters:
+                    n = Notion(cfg)
+                    n.verify()
+                    masters = n.masters()
+                print(
+                    dump(
+                        replay(
+                            j, ref, masters, cfg["official_hosts"], legacy=opts.legacy
+                        )
+                    )
+                )
                 return 0
-            require(
-                cfg.get("trial") is False or cfg.get("paid") is False, "trial_cli_only"
-            )
-            errors = Pipeline(j, cfg).run()
-            j.set("last_run", {"at": now().isoformat(), "errors": errors})
-            print(dump({"errors": errors}))
+            require(cfg.get("paid") is False, "trial_cli_only")
+            p = Pipeline(j, cfg)
+            errors = p.run()
+            report = p.report(errors)
+            j.set("last_run", report)
+            j.set(p.key("run:" + report["at"]), report)
+            print(dump(report))
             return 20 if errors else 0
         finally:
             j.db.close()

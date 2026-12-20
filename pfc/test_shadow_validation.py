@@ -45,7 +45,13 @@ class ParentTest(unittest.TestCase):
 class ShadowTest(unittest.TestCase):
     def test_seven_simulated_mornings(self):
         cfg = copy.deepcopy(CFG)
-        cfg.update(mode="SHADOW", environment="test", trial=False)
+        cfg.update(
+            mode="SHADOW",
+            environment="test",
+            trial=True,
+            folder="/pfc_shadow_test",
+            test_folder_id="id:test",
+        )
         j = Journal(":memory:", initialize=True)
         self.addCleanup(j.db.close)
         n = Fake()
@@ -68,14 +74,14 @@ class ShadowTest(unittest.TestCase):
             morning += timedelta(days=1)
             self.assertEqual(run.run(box), [])
             self.assertEqual(run.run(box), [])
-            report = j.get("SHADOW:sync:" + date_for(meal))["report"]
+            report = j.get("mock:SHADOW:sync:" + date_for(meal))["report"]
             self.assertEqual(report["values"]["Kcal"], 625)
             self.assertEqual(report["estimated"]["Kcal"], 75)
             self.assertEqual(len(report["ids"]), 2)
         n.rows[0]["倍率"] = 0.5
         self.assertEqual(run.run(box), [])
         self.assertEqual(
-            j.get("SHADOW:sync:" + date_for(T))["report"]["values"]["Kcal"], 350
+            j.get("mock:SHADOW:sync:" + date_for(T))["report"]["values"]["Kcal"], 350
         )
         self.assertEqual((n.calls, box.reads, len(n.rows)), (7, 7, 14))
         self.assertFalse(n.healths or n.daily)

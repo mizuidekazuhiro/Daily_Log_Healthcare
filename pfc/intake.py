@@ -5,6 +5,8 @@ import hashlib
 import json
 import math
 import os
+import re
+import secrets
 import sqlite3
 from datetime import date, datetime, timedelta
 from pathlib import Path
@@ -50,20 +52,75 @@ def request(method, url, **opts):
     return r
 
 
+TEST_FOLDER = "/pfc_shadow_test"
+
+
+def guard_source(cfg):
+    if cfg["mode"] == "SHADOW":
+        require(
+            cfg.get("environment") == "test"
+            and cfg.get("folder") == TEST_FOLDER
+            and re.fullmatch(r"id:[a-zA-Z0-9_-]+", cfg.get("test_folder_id", "")),
+            "test_folder",
+        )
+    else:
+        require(
+            cfg["mode"] == "LIVE"
+            and cfg["environment"] == "production"
+            and not cfg.get("test_folder_id")
+            and cfg["folder"] == "/{year}_meal",
+            "folder",
+        )
+
+
+def pin_path():
+    # Windows Known Folder, independent of --config, cwd and LOCALAPPDATA overrides.
+    import ctypes
+
+    path = ctypes.create_unicode_buffer(260)
+    require(
+        os.name == "nt"
+        and ctypes.windll.shell32.SHGetFolderPathW(None, 35, None, 0, path) == 0,
+        "billing_pc",
+    )
+    return Path(path.value) / "DailyLogHealthcare" / "state" / "pfc-billing.json"
+
+
+def trial_guard(cfg):
+    require(
+        cfg.get("trial") is True
+        and cfg.get("paid") is True
+        and cfg.get("mode") == "SHADOW"
+        and cfg.get("environment") == "test",
+        "trial_guard",
+    )
+
+
 class Journal:
-    def __init__(self, path, *, initialize=False):
+    def __init__(self, path, *, initialize=False, free_only=False):
+        self.costs_available = True
         existing = Path(path).exists()
         require(existing != initialize, "ledger_state")
-        self.db = sqlite3.connect(path, timeout=2)
+        self.path = Path(path).resolve()
+        self.db = sqlite3.connect(
+            path if initialize else self.path.as_uri() + "?mode=rw",
+            timeout=2,
+            uri=not initialize,
+        )
         if existing:
             try:
                 require(
                     self.db.execute("pragma application_id").fetchone() == (734211,),
                     "ledger_id",
                 )
-                self.db.execute(
-                    "select id,month,trial,reserved,paid,inputs,outputs,rates,result from costs limit 0"
-                )
+                try:
+                    self.db.execute(
+                        "select id,month,trial,reserved,paid,inputs,outputs,rates,result from costs limit 0"
+                    )
+                except sqlite3.OperationalError:
+                    if not free_only:
+                        raise
+                    self.costs_available = False
                 self.db.execute("select id,meta,raw,stage,reason from photos limit 0")
                 self.db.execute("select k,v from state limit 0")
             except Exception:
@@ -102,10 +159,91 @@ class Journal:
                 (stage, reason, stage, id),
             )
 
+    def bind(self):
+        # One-time enrolment of this existing ledger; never create/replace it here.
+        pin = pin_path()
+        require(not pin.exists() and not self.get("billing_id"), "already_bound")
+        ident = secrets.token_hex(32)
+        with pin.open("x", encoding="utf8") as f:
+            f.write(dump([str(self.path), ident]))
+        self.set("billing_id", ident)
+
+    def check_pin(self):
+        try:
+            ident = self.get("billing_id")
+            require(
+                ident
+                and json.loads(pin_path().read_text(encoding="utf8"))
+                == [str(self.path), ident],
+                "billing_ledger",
+            )
+        except (OSError, ValueError):
+            raise Hold("billing_ledger") from None
+
+    def advance_pin(self):
+        # Rotate before committing the reservation. A crash between stores blocks
+        # subsequent paid work, as does restoring only the older SQLite file.
+        self.check_pin()
+        ident = secrets.token_hex(32)
+        self.db.execute("update state set v=? where k='billing_id'", (dump(ident),))
+        with pin_path().open("r+", encoding="utf8") as f:
+            f.write(dump([str(self.path), ident]))
+            f.truncate()
+            f.flush()
+            os.fsync(f.fileno())
+
+    def daily_charges(self, t):
+        if not self.costs_available:
+            return None
+        day = t.astimezone(JST).date().isoformat()
+        rows = self.db.execute(
+            """select count(*),coalesce(sum(paid),0),
+            coalesce(sum(case when paid is null then reserved else 0 end),0)
+            from costs join state on state.k='attempt:'||costs.id
+            where state.v like ? and costs.id like 'trial:%'""",
+            ('"' + day + "T%",),
+        ).fetchone()
+        return {
+            "jst_day": day,
+            "attempts": rows[0],
+            "usage_estimate_microyen": rows[1],
+            "pending_microyen": rows[2],
+        }
+
+    def charges(self):
+        if not self.costs_available:
+            return None
+        count, paid, pending, n = (
+            self.db.execute("""select count(*),coalesce(sum(paid),0),
+            coalesce(sum(case when paid is null then reserved else 0 end),0),
+            count(*)-count(paid) from costs where id not like 'mock:%'""").fetchone()
+        )
+        return {
+            "attempts": count,
+            "usage_estimate_microyen": paid,
+            "pending_microyen": pending,
+            "unsettled": n,
+        }
+
+    def cached(self, id):
+        require(self.costs_available, "ledger_invalid")
+        row = self.db.execute(
+            "select paid,result from costs where id=?", (id,)
+        ).fetchone()
+        if not row:
+            return None
+        require(row[0] is not None, "unsettled")
+        require(row[1] is not None, "invalid_response")
+        return validate({"dishes": json.loads(row[1])})
+
     def reserve(self, id, cfg, t):
         # All amounts are integer micro-yen. No automatic re-dispatch after an ambiguous result.
         r = cfg["pricing"]
-        require(cfg.get("paid") is True and type(cfg["trial"]) is bool, "disabled")
+        require(cfg.get("paid") is True and cfg.get("trial") is True, "disabled")
+        if not id.startswith("mock:"):
+            trial_guard(cfg)
+            self.check_pin()
+        t = t.astimezone(JST)
         require(
             r["model"] == "gpt-5.6-luna"
             and 0 < r["valid_days"] <= 31
@@ -115,7 +253,7 @@ class Journal:
         require(
             num(r["usd_per_million_input"]) >= 0.2
             and num(r["usd_per_million_output"]) >= 1.2
-            and num(r["yen_per_usd"], 1000, True)
+            and num(r["yen_per_usd"], 1000, True) >= 160
             and num(r["margin"], 10) >= 1.25,
             "rates",
         )
@@ -127,20 +265,43 @@ class Journal:
         with self.db:
             self.db.execute("begin immediate")
             require(not self.get("halt"), "ledger_halt")
-            row = self.db.execute(
-                "select result from costs where id=?", (id,)
-            ).fetchone()
-            if row:
-                require(row[0], "unsettled")
-                return json.loads(row[0])
+            require(
+                not self.db.execute("""select 1 from state where k like 'attempt:%'
+                and not exists (select 1 from costs where id=substr(k,9)) limit 1""").fetchone(),
+                "ledger_invalid",
+            )
+            cached = self.cached(id)
+            if cached is not None:
+                return cached
+            if id.startswith("trial:"):
+                require(
+                    not self.db.execute(
+                        "select 1 from costs where id=?", (id.split(":")[-1],)
+                    ).fetchone(),
+                    "legacy_cost",
+                )
+            require(
+                not self.db.execute(
+                    "select 1 from costs where paid is null"
+                ).fetchone(),
+                "unsettled",
+            )
+            require(
+                not self.db.execute("""select 1 from costs where typeof(paid)!='integer'
+                or paid<0 or typeof(reserved)!='integer' or reserved<paid or reserved<=0""").fetchone(),
+                "ledger_invalid",
+            )
+            scope = (
+                "id like 'mock:%'" if id.startswith("mock:") else "id not like 'mock:%'"
+            )
             for where, args, cap in [
                 ("month=?", (month,), limit),
-                ("trial=1", (), trial_limit),
+                ("1=1", (), trial_limit),
             ]:
-                if where == "trial=1" and not cfg["trial"]:
-                    continue
                 used = self.db.execute(
                     "select coalesce(sum(coalesce(paid,reserved)),0) from costs where "
+                    + scope
+                    + " and "
                     + where,
                     args,
                 ).fetchone()[0]
@@ -149,13 +310,23 @@ class Journal:
                 "insert into costs(id,month,trial,reserved,rates) values (?,?,?,?,?)",
                 (id, month, cfg["trial"], reserve, dump(r)),
             )
+            self.db.execute(
+                "insert into state values (?,?)", ("attempt:" + id, dump(t.isoformat()))
+            )
+            if not id.startswith("mock:"):
+                self.advance_pin()
         return None
 
-    def infer(self, id, image, cfg, api, clock=now):
-        row = self.db.execute("select result from costs where id=?", (id,)).fetchone()
-        if row:
-            require(row[0], "unsettled")
-            return json.loads(row[0])
+    def infer(self, id, image, cfg, api, clock=None):
+        if api is ai:
+            trial_guard(cfg)
+            require(re.fullmatch(r"trial:[a-f0-9]{64}", id), "trial_id")
+            self.check_pin()
+        else:
+            id = "mock:" + cfg["mode"] + ":" + id
+        cached = self.cached(id)
+        if cached is not None:
+            return cached
         body = {
             "model": cfg["pricing"]["model"],
             "store": False,
@@ -185,7 +356,7 @@ class Journal:
             },
         }
         require(len(dump([PROMPT, SCHEMA]).encode()) < 5200, "prompt_size")
-        cached = self.reserve(id, cfg, clock())
+        cached = self.reserve(id, cfg, (clock or now)())
         if cached is not None:
             return cached
         response = api(body)
@@ -211,7 +382,7 @@ class Journal:
             with self.db:
                 self.db.execute(
                     "update costs set paid=?,inputs=?,outputs=?,result=? where id=?",
-                    (paid, i, o, dump(result) if result else None, id),
+                    (paid, i, o, dump(result) if result is not None else None, id),
                 )
         return result
 
@@ -235,21 +406,46 @@ def ai(body):
 
 
 class Dropbox:
-    def __init__(self):
+    def __init__(self, cfg):
+        guard_source(cfg)
+        shadow = cfg["mode"] == "SHADOW"
+        prefix = "PFC_TEST_DROPBOX_" if shadow else "PFC_DROPBOX_"
         token = request(
             "POST",
             "https://api.dropboxapi.com/oauth2/token",
             data=urlencode(
                 {
                     "grant_type": "refresh_token",
-                    "refresh_token": os.environ["PFC_DROPBOX_REFRESH"],
-                    "client_id": os.environ["PFC_DROPBOX_ID"],
-                    "client_secret": os.environ["PFC_DROPBOX_SECRET"],
+                    "refresh_token": os.environ[prefix + "REFRESH"],
+                    "client_id": os.environ[prefix + "ID"],
+                    "client_secret": os.environ[prefix + "SECRET"],
                 }
             ),
             headers={"Content-Type": "application/x-www-form-urlencoded"},
         ).json()["access_token"]
         self.headers = {"Authorization": "Bearer " + token}
+        if shadow:
+            info = request(
+                "POST",
+                "https://api.dropboxapi.com/2/files/get_metadata",
+                headers=self.headers,
+                json={"path": TEST_FOLDER},
+            ).json()
+            require(
+                info[".tag"] == "folder"
+                and info["id"] == cfg["test_folder_id"]
+                and info["path_lower"] == TEST_FOLDER
+                and not info.get("sharing_info"),
+                "test_folder",
+            )
+
+    def baseline(self, folder):
+        return request(
+            "POST",
+            "https://api.dropboxapi.com/2/files/list_folder/get_latest_cursor",
+            headers=self.headers,
+            json={"path": folder, "recursive": False},
+        ).json()["cursor"]
 
     def page(self, folder, cursor):
         return request(
@@ -266,22 +462,28 @@ class Dropbox:
             "https://content.dropboxapi.com/2/files/download",
             headers={
                 **self.headers,
-                "Dropbox-API-Arg": json.dumps({"path": e["id"], "rev": e["rev"]}),
+                "Dropbox-API-Arg": json.dumps(
+                    {"path": e.get("path_lower") or e["id"], "rev": e["rev"]}
+                ),
             },
         )
         meta = json.loads(r.headers["Dropbox-API-Result"])
         require(
             (meta["id"], meta["rev"]) == (e["id"], e["rev"])
+            and meta.get("path_lower") == e.get("path_lower")
             and drop_hash(r.content) == e["content_hash"],
             "revision",
         )
         return r.content
 
 
-def collect(j, box, cfg, t):
+def collect(j, box, cfg, t, stats=None, namespace=None):
+    guard_source(cfg)
+    stats = stats if stats is not None else {}
+    shadow = cfg["mode"] == "SHADOW"
     start = timestamp(cfg["start_at"])
-    require(cfg["folder"] == "/{year}_meal" and start <= t, "folder")
-    prefix = cfg["mode"] + ":"
+    require(start <= t, "folder")
+    prefix = namespace or cfg["mode"] + ":"
     # Arm once. No history is eligible, including the first inventory and cursor resets.
     armed = j.get(prefix + "armed")
     if not armed:
@@ -289,21 +491,42 @@ def collect(j, box, cfg, t):
         j.set(prefix + "armed", armed)
     boundary = max(start, timestamp(armed))
     failures = []
-    for year in sorted({t.year, (t - timedelta(days=45)).year}, reverse=True):
+    for year in (
+        [t.year]
+        if shadow
+        else sorted({t.year, (t - timedelta(days=45)).year}, reverse=True)
+    ):
         folder = cfg["folder"].format(year=year)
         key = prefix + "cursor" + folder
         cursor = j.get(key)
+        if shadow and not cursor:
+            require(not j.get(key + ":lost"), "cursor_lost")
+            cursor = box.baseline(folder)
+            require(isinstance(cursor, str) and cursor, "cursor")
+            j.set(key, cursor)
+            continue
         for _ in range(20):
             try:
                 page = box.page(folder, cursor)
             except Hold as exc:
                 if str(exc) == "http_409" and cursor:
+                    if shadow:
+                        j.set(key + ":lost", True)
                     j.set(key, None)
                 if str(exc) == "http_409":
                     if cursor or year == t.year:
                         failures.append("folder_or_cursor")
                     break
                 raise
+            if shadow:
+                for entry in page["entries"]:
+                    require(
+                        entry.get("path_lower")
+                        == TEST_FOLDER + "/" + entry["name"].lower()
+                        and not re.search(r"[/\\]", entry["name"])
+                        and not entry.get("sharing_info"),
+                        "test_entry",
+                    )
             for f in page["entries"]:
                 if f[".tag"] != "file" or Path(f["name"]).suffix.lower() not in (
                     ".jpg",
@@ -314,6 +537,8 @@ def collect(j, box, cfg, t):
                     ".webp",
                 ):
                     continue
+                if shadow:
+                    require(f.get("id") and f.get("rev"), "test_entry")
                 arrival = timestamp(f["server_modified"])
                 if arrival < boundary:
                     continue
@@ -328,15 +553,20 @@ def collect(j, box, cfg, t):
                     )
                 }
                 h = meta["content_hash"]
-                require(isinstance(h, str) and len(h) == 64, "file_hash")
+                require(
+                    isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h), "file_hash"
+                )
                 seen = prefix + "seen:" + digest(dump([f["id"], f["rev"]]).encode())
+                stats["arrivals"] = stats.get("arrivals", 0) + 1
                 if j.get(seen):
+                    stats["duplicates"] = stats.get("duplicates", 0) + 1
                     continue
                 identity = prefix + "file:" + digest(f["id"].encode())
                 id = prefix + h
                 if not j.db.execute(
                     "select 1 from photos where id=?", (id,)
                 ).fetchone():
+                    stats["new"] = stats.get("new", 0) + 1
                     stage = "new"
                     reason = None
                     raw = None
@@ -360,6 +590,8 @@ def collect(j, box, cfg, t):
                             "insert or ignore into photos values(?,?,?,?,?)",
                             (id, dump(meta), raw, stage, reason),
                         )
+                else:
+                    stats["duplicates"] = stats.get("duplicates", 0) + 1
                 j.set(identity, h)
                 j.set(seen, h)
             cursor = page["cursor"]

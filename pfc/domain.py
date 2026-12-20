@@ -2,7 +2,8 @@
 
 import math
 import re
-from datetime import datetime, timedelta, timezone
+import unicodedata
+from datetime import date, datetime, timedelta, timezone
 from decimal import ROUND_HALF_UP, Decimal
 from io import BytesIO
 from urllib.parse import urlsplit
@@ -123,7 +124,7 @@ labelは現物表示で読めた値だけ、他はnull。estimateは同じbasis�
 def validate(data):
     require(isinstance(data, dict) and set(data) == {"dishes"})
     items = data["dishes"]
-    require(isinstance(items, list) and 1 <= len(items) <= 12, "no_dishes")
+    require(isinstance(items, list) and len(items) <= 12, "structure")
     for item in items:
         require(isinstance(item, dict) and set(item) == set(FIELDS))
         for k, v in FIELDS.items():
@@ -136,7 +137,7 @@ def validate(data):
                 )
         require(
             item["name"].strip()
-            and item["unit"] in UNITS
+            and unit(item["unit"]) in UNITS
             and type(item["uncertain"]) is bool
         )
         for key in ("basis", "amount"):
@@ -150,25 +151,68 @@ def validate(data):
                 num(x, MAX[k])
     roots = [i for i in items if not i["part_of"]]
     require(
-        all(i["part_of"] in {r["name"] for r in roots} for i in items if i["part_of"]),
+        all(
+            norm(i["part_of"]) in {norm(r["name"]) for r in roots}
+            for i in items
+            if i["part_of"]
+        ),
         "orphan",
     )
     return roots
 
 
+def norm(s):
+    return " ".join(unicodedata.normalize("NFKC", s or "").split()).casefold()
+
+
+def unit(s):
+    v = norm(s)
+    return {"グラム": "g", "ミリリットル": "ml", "人前": "食", "食分": "食"}.get(v, v)
+
+
+def stage(s):
+    v = norm(s)
+    return {"調理済み": "調理後", "調理済": "調理後", "未調理": "調理前"}.get(v, v)
+
+
+def source_ok(url, checked, hosts):
+    try:
+        u = urlsplit(url or "")
+        return (
+            bool(checked)
+            and date.fromisoformat(checked).isoformat() == checked
+            and date.fromisoformat(checked) <= datetime.now(JST).date()
+            and u.scheme == "https"
+            and u.netloc in hosts
+            and u.hostname == u.netloc
+            and not u.query
+            and not u.fragment
+            and not re.search(r"[\s\\@]", url)
+        )
+    except (ValueError, TypeError):
+        return False
+
+
 def trusted(m, d, hosts):
-    if not m["使用中"] or d["uncertain"] or d["unit"] != m["単位"]:
+    if not m["使用中"] or d["uncertain"] or unit(d["unit"]) != unit(m["単位"]):
         return False
-    if d["name"] not in [m["料理名"], *re.split(r"[,、\n]", m["別名"] or "")]:
+    if norm(d["name"]) not in {
+        norm(x) for x in [m["料理名"], *re.split(r"[,、，\n]", m["別名"] or "")] if x
+    }:
         return False
-    if (m["調理状態"] or "") != d["stage"]:
+    if stage(m["調理状態"]) != stage(d["stage"]):
         return False
     if m["根拠"] == "本人" and not (
-        m["ブランド"] or m["規格"] or d["brand"] or d["spec"]
+        m["ブランド"]
+        or m["規格"]
+        or d["brand"]
+        or d["spec"]
+        or d["version"]
+        or m.get("版")
     ):
         return True
     if not all(
-        d[k] and d[k] == m[f]
+        norm(d[k]) and norm(d[k]) == norm(m.get(f))
         for k, f in (
             ("brand", "ブランド"),
             ("country", "国"),
@@ -179,23 +223,16 @@ def trusted(m, d, hosts):
         return False
     if m["根拠"] == "本人":
         return True
-    u = urlsplit(m["出典URL"] or "")
-    return (
-        m["根拠"] == "公式"
-        and bool(m["確認日"])
-        and u.scheme == "https"
-        and u.netloc in hosts
-        and not u.username
-        and not u.query
-        and not u.fragment
-    )
+    return m["根拠"] == "公式" and source_ok(m["出典URL"], m["確認日"], hosts)
 
 
-def resolve(d, masters, hosts):
+def resolve(d, masters, hosts, lookup=None):
     matches = [m for m in masters if trusted(m, d, hosts)]
     own = [m for m in matches if m["根拠"] == "本人"]
     pool = own or matches
     m = pool[0] if len(pool) == 1 else None
+    if not pool and lookup and any(x is None for x in d["label"].values()):
+        m = lookup(d, hosts)
     basis = num(m["基準量"], positive=True) if m else d["basis"]
     ratio = num(d["amount"] * d["fraction"] / basis, 1000)
     vals = {}
@@ -221,7 +258,7 @@ def resolve(d, masters, hosts):
         "根拠": " ".join(k + "=" + v for k, v in sources.items())
         + (" 量・取り分等は推定" if estimated else ""),
         "規格": d["spec"],
-        "Master": m["id"] if m else None,
+        "Master": m.get("id") if m else None,
         "出典URL": m["出典URL"] if m and "公式" in sources.values() else None,
         "確認日": m["確認日"] if m else None,
         "分量": f"{d['amount']}{d['unit']} × {d['fraction']} / {basis}{d['unit']} {d['stage']}",
