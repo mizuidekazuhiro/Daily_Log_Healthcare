@@ -21,6 +21,7 @@ from domain import (
     unit,
 )
 from intake import Dropbox, collect, dump, guard_source, now, request
+from meal_context import MealContext
 from notion import Notion, equals
 
 
@@ -77,6 +78,8 @@ class Pipeline:
                 "mock_only",
             )
         self.masters = None
+        self.context = None
+        self.observed = []
 
     def key(self, k):
         return self.ns + k
@@ -99,6 +102,9 @@ class Pipeline:
             try:
                 require(unit(m["単位"]) in UNITS, "unit")
                 num(m["基準量"], positive=True)
+                self.observed = [
+                    {"name": m["料理名"], "brand": m.get("ブランド") or ""}
+                ]
                 return [
                     {
                         "料理名": m["料理名"],
@@ -119,6 +125,7 @@ class Pipeline:
             dishes = self.j.cached("trial:" + h)
             require(dishes is not None, self.j.get("blocked:" + h) or "awaiting_trial")
         require(dishes, "non_food")
+        self.observed = dishes
         return classify_dishes(dishes, self.masters, self.c["official_hosts"])
 
     def ingest(self, h, meta, raw, stage, why):
@@ -131,13 +138,15 @@ class Pipeline:
             "foreign_snapshot",
         )
         if not frozen:
+            self.observed = []
+            gps = {} if self.context and self.context.location else None
             when = timestamp(meta["server_modified"])
             basis = "server_modified"
             try:
                 if stage == "held":
                     raise Hold(why)
                 try:
-                    image, when, basis = prepare(raw, meta)
+                    image, when, basis = prepare(raw, meta, local_gps=gps)
                 except (OSError, ValueError, TypeError, RuntimeError, SyntaxError):
                     raise Hold("decode") from None
                 day = date_for(when)
@@ -207,6 +216,11 @@ class Pipeline:
                     }
                 )
             j.set(self.key("snapshot:" + h), frozen)
+            if self.context:
+                try:
+                    self.context.queue(h, frozen, self.observed, basis, when, gps)
+                except Exception:  # noqa: BLE001 - optional hints must not affect ingestion
+                    self.stats["context_skipped"] += 1
         existing = self.n.records(equals("写真ID", "rich_text", photo_id))
         ids = {v["明細ID"] for v in existing}
         require(
@@ -448,6 +462,14 @@ class Pipeline:
         if not self.n:
             self.n = Notion(cfg)
         self.n.verify()
+        self.context = None
+        self.stats.update(context_skipped=0, context_notes=0)
+        opts = cfg.get("context")
+        if isinstance(opts, dict) and opts.get("enabled") is True and opts.get("shops"):
+            try:
+                self.context = MealContext(self)
+            except Exception:  # noqa: BLE001
+                self.stats["context_skipped"] += 1
         errors = [] if self.j.costs_available else ["ledger_invalid"]
         try:
             source = box or Dropbox(cfg)
@@ -484,4 +506,9 @@ class Pipeline:
                 self.sync(key[-10:])
             except Exception as exc:  # noqa: BLE001 - block only the affected day
                 errors.append(reason(exc))
+        if self.context:
+            try:
+                self.context.refresh()
+            except Exception:  # noqa: BLE001
+                self.stats["context_skipped"] += 1
         return errors

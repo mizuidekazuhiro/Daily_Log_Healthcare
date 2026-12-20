@@ -38,12 +38,12 @@ def drop_hash(data):
     )
 
 
-def request(method, url, **opts):
+def request(method, url, *, timeout=(5, 45), **opts):
     try:
         with requests.Session() as session:
             session.trust_env = False
             r = session.request(
-                method, url, timeout=(5, 45), allow_redirects=False, **opts
+                method, url, timeout=timeout, allow_redirects=False, **opts
             )
     except requests.RequestException:
         raise Hold("transport_unknown") from None

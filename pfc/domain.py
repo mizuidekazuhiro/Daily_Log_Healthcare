@@ -50,7 +50,37 @@ def timestamp(s):
     return t
 
 
-def prepare(raw, meta):
+def photo_location(exif):
+    # DMS and GPSHPositioningError, in metres. Never copy into upload metadata.
+    try:
+        gps = exif.get_ifd(34853)
+
+        def degrees(key, refs, limit):
+            ref = gps[key]
+            if isinstance(ref, bytes):
+                ref = ref.decode("ascii")
+            a, b, c = map(float, gps[key + 1])
+            value = a + b / 60 + c / 3600
+            require(
+                ref in tuple(refs)
+                and a >= 0
+                and 0 <= b < 60
+                and 0 <= c < 60
+                and value <= limit
+            )
+            return value if ref == refs[0] else -value
+
+        xy = degrees(1, "NS", 90), degrees(3, "EW", 180)
+        acc = float(gps.get(31, 0))
+        return {
+            "point": xy,
+            "accuracy": acc if math.isfinite(acc) and acc > 0 else None,
+        }
+    except Exception:  # noqa: BLE001 - GPS is optional even with malformed EXIF
+        return {}
+
+
+def prepare(raw, meta, *, local_gps=None):
     require(len(raw) <= 25 * 1024**2, "size")
     with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP", "HEIF")) as im:
         require(
@@ -58,6 +88,8 @@ def prepare(raw, meta):
             "image",
         )
         exif = im.getexif()
+        if local_gps is not None:
+            local_gps.update(photo_location(exif))
         detail = exif.get_ifd(34665) if 34665 in exif else {}
         shot = detail.get(36867) or exif.get(36867)
         when = None

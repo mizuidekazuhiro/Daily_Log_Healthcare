@@ -27,5 +27,11 @@
   "health": "",
   "diary_origin": "",
   "official_hosts": [],
+  "context": {
+    "enabled": false,
+    "location": false,
+    "sources": {},
+    "shops": []
+  },
   "python": ""
 }

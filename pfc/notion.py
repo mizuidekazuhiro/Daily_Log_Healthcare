@@ -305,6 +305,21 @@ class Notion:
             "PATCH",
         )
 
+    def context_note(self, row, previous, note):
+        from meal_context import unchanged
+
+        path = "pages/" + uid(row["id"])
+        current = self.call(path)
+        require(
+            not current.get("in_trash")
+            and uid(current["parent"]["data_source_id"]) == uid(self.c["log"]),
+            "context_parent",
+        )
+        fresh = decode(current, self.schema)
+        require(unchanged(fresh, row) and fresh["理由"] == previous, "context_edit")
+        self.call(path, {"properties": {"理由": {"rich_text": rich(note)}}}, "PATCH")
+        require(read(self.call(path)["properties"]["理由"]) == note, "context_readback")
+
     def health(self, day):
         found = list(self.query("health", equals("Date", "date", day)))
         require(len(found) <= 1, "duplicate_health")

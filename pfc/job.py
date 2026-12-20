@@ -76,6 +76,7 @@ def main():
             "evaluate",
             "image-id",
             "rehearse",
+            "compare-context",
         ],
     )
     parser.add_argument("--config", type=Path)
@@ -86,6 +87,11 @@ def main():
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--with-test-masters", action="store_true")
     opts = parser.parse_args()
+    if opts.action == "compare-context":
+        from context_rehearsal import comparison
+
+        print(dump(comparison()))
+        return 0
     if opts.action == "rehearse":
         from rehearsal import week
 
