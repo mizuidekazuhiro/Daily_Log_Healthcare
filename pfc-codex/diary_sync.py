@@ -1,12 +1,14 @@
 """Daily diary bridge. Run only under the Codex photo lock. No mail or publishing."""
 
+import hashlib
 import json
 import math
 import os
+import re
 import sys
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from urllib.parse import unquote
+from urllib.parse import quote, unquote
 
 import requests
 
@@ -205,8 +207,6 @@ def prefix(vals):
 
 
 def matches(summary, vals):
-    import re
-
     return (
         summary.startswith(prefix(vals))
         and re.fullmatch(r"(?:—|\d+(?:\.\d+)?) kg", summary[len(prefix(vals)) :])
@@ -306,6 +306,158 @@ def sync(remote, book, save, day, values, apply, adopt=False):
     return "synced" if values != EMPTY else "cleared"
 
 
+LINKS = "食事写真リンク"
+
+
+def preview(value):
+    match = re.fullmatch(
+        r"https://www\.dropbox\.com/preview/[0-9]{4}_meal/([^/]+)", value
+    )
+    require(match and len(value) <= 2000, "preview_invalid")
+    name = unquote(match[1], errors="strict")
+    require(
+        not re.search(r"[/\\\x00-\x1f\x7f]", name)
+        and re.search(r"\.(?:jpe?g|heic|heif|png|webp)$", name, re.IGNORECASE)
+        and quote(name, safe="") == match[1],
+        "preview_invalid",
+    )
+    return value
+
+
+def read_links(day, ident, params):
+    result = api(
+        "data_sources/" + D + "/query",
+        "POST",
+        {
+            "filter": {"property": "Target Date", "date": {"equals": day}},
+            "page_size": 2,
+        },
+        params,
+    )
+    require(
+        not result["has_more"] and len(result["results"]) == 1, "link_day_ambiguous"
+    )
+    row = result["results"][0]
+    props = row["properties"]
+    target = props["Target Date"]["date"]
+    require(
+        row["id"] == ident
+        and row["parent"]["database_id"] == DB[D]
+        and row["parent"]["data_source_id"] == D
+        and not row.get("archived")
+        and not row.get("in_trash")
+        and target
+        and target["start"] == day
+        and not target.get("end"),
+        "link_day_changed",
+    )
+    spans = props[LINKS]["rich_text"]
+    if len(spans) >= 25 or props[LINKS].get("has_more"):
+        # Large inline properties may be truncated. Verify the full field first.
+        prop = quote(unquote(props[LINKS]["id"]), safe="")
+        page = api(f"pages/{ident}/properties/{prop}", params={"page_size": 100})
+        require(not page["has_more"], "link_capacity")
+        complete = [item["rich_text"] for item in page["results"]]
+        require(complete[: len(spans)] == spans, "link_concurrent_edit")
+        spans = complete
+    saved = []
+    for i, item in enumerate(spans, 1):
+        expected = ("　" if i > 1 else "") + "写真" + str(i)
+        require(
+            item["type"] == "text"
+            and item["plain_text"] == expected
+            and item.get("href")
+            and item["text"]["link"]["url"] == item["href"]
+            and not any(
+                v not in (False, "default")
+                for v in item.get("annotations", {}).values()
+            ),
+            "link_user_edit",
+        )
+        saved.append(preview(item["href"]))
+    return saved
+
+
+def append_links(day, ident, wanted, params):
+    """Append missing links only. Reject edits and never touch Meal Photos or page content."""
+    old = read_links(day, ident, params)
+    merged = list(dict.fromkeys([*old, *map(preview, wanted)]))
+    require(len(set(old)) == len(old) and len(merged) <= 100, "link_capacity")
+    if old == merged:
+        return "verified"
+    require(read_links(day, ident, params) == old, "link_concurrent_edit")
+    spans = [
+        {
+            "type": "text",
+            "text": {
+                "content": ("　" if i > 1 else "") + "写真" + str(i),
+                "link": {"url": url},
+            },
+        }
+        for i, url in enumerate(merged, 1)
+    ]
+    api("pages/" + ident, "PATCH", {"properties": {LINKS: {"rich_text": spans}}})
+    require(read_links(day, ident, params) == merged, "link_readback")
+    return "linked"
+
+
+def link_days(book, statuses, index, ledger):
+    params = None
+    output = {}
+    for day, urls in index.items():
+        if day not in statuses:
+            continue
+        try:
+            require(
+                statuses[day] in ("synced", "verified", "unchanged"),
+                "nutrition_pending",
+            )
+            entry = book.get(day, {})
+            require(entry.get("d") and not entry.get("pending"), "link_untracked")
+            require(isinstance(urls, list) and 0 < len(urls) <= 100, "link_count")
+            wanted = list(dict.fromkeys(preview(x) for x in urls))
+            stamp = hashlib.sha256(json.dumps(sorted(wanted)).encode()).hexdigest()
+            if entry.get("link_stamp") == stamp:
+                continue
+            if params is None:
+                data = api("data_sources/" + D)
+                fields = data["properties"]
+                require(
+                    data["id"] == D
+                    and data["parent"]["database_id"] == DB[D]
+                    and fields[LINKS]["type"] == "rich_text"
+                    and fields["Target Date"]["type"] == "date",
+                    "link_schema",
+                )
+                params = [
+                    ("filter_properties", unquote(fields[k]["id"]))
+                    for k in ("Target Date", LINKS)
+                ]
+            output[day] = append_links(day, entry["d"], wanted, params)
+            entry["link_stamp"] = stamp
+            persist(ledger, book)
+        except Hold as e:
+            output[day] = str(e)
+        except (OSError, ValueError, KeyError, TypeError, requests.RequestException):
+            output[day] = "link_pending"
+    return output
+
+
+def sync_links(book, result):
+    path = ROOT / "work" / "meal-links.json"
+    if not path.is_file():
+        return
+    try:
+        require(
+            path.resolve() == path and path.stat().st_size <= 2_000_000, "link_file"
+        )
+        index = json.loads(path.read_text(encoding="utf8"))
+        require(isinstance(index, dict), "link_file")
+        result["_links"] = link_days(book, result, index, LEDGER)
+    except (Hold, OSError, ValueError, KeyError, TypeError):
+        result["_links"] = {"error": "link_index"}
+
+
 def main():
     apply = sys.argv[1] == "publish"
     adopt = sys.argv[1] == "adopt"
@@ -342,6 +494,8 @@ def main():
             requests.RequestException,
         ) as e:
             result[day] = type(e).__name__
+    if apply:
+        sync_links(book, result)
     return result
 
 

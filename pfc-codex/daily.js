@@ -11,11 +11,11 @@ async function local(op,info){
   const tty=op==="io";
   const input=op==="checkpoint"?"@'\n"+JSON.stringify(info)+"\n'@ | ":"";
   const cmd=py+input+"& '.\\env\\Scripts\\python.exe' '.\\stage.py' "+op;
-  let a=await tools.exec_command({cmd,tty,yield_time_ms:tty?100:30000});
+  let a=await tools.exec_command({cmd,tty,yield_time_ms:tty?100:30000,max_output_tokens:40000});
   let output=a.output;
   if(tty){
     guard(a.session_id,"input_unavailable");
-    a=await tools.write_stdin({session_id:a.session_id,chars:JSON.stringify(info)+"\r",yield_time_ms:1000});
+    a=await tools.write_stdin({session_id:a.session_id,chars:JSON.stringify(info).replace(/[^\x20-\x7e]/g,c=>"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"))+"\r",yield_time_ms:1000});
     output=a.output
   }
   while(a.session_id){a=await tools.write_stdin({session_id:a.session_id,chars:"",yield_time_ms:20000});output+=a.output}
@@ -91,7 +91,7 @@ async function scan(){
   let list=[];
   for(let y=year(after);y<=year(until);y++)list.push(...await source("/"+y+"_meal",after,until));
   if(year(after)===year(until)&&new Date(until+32400000).getUTCMonth()===0)list.push(...await source("/"+(year(until)-1)+"_meal",after,until));
-  const pending=[], seen=new Set(state.done);
+  const pending=[], previews={}, seen=new Set(state.done);
   list.sort((a,b)=>a.modified_time.localeCompare(b.modified_time));
   for(let start=0;start<list.length;start+=9){
    const group=list.slice(start,start+9);
@@ -101,14 +101,18 @@ async function scan(){
    for(const [j,x] of r.structuredContent.entries.entries()){
      const hash=x.content_hash;guard(/^[0-9a-f]{64}$/.test(hash),"hash_missing");
      if(seen.has(hash))continue;
+     guard(!x.path_display||x.path_display===group[j].path_display,"photo_moved");
      seen.add(hash);
-     inputs.push({hash,url:x.download_url,client:group[j].client_modified,server:group[j].modified_time})
+     inputs.push({hash,url:x.download_url,path:group[j].path_display,client:group[j].client_modified,server:group[j].modified_time})
    }
    if(!inputs.length)continue;
-   const result=await local("io",{action:"download",list:inputs});
-   for(const x of result){guard(!x.error,"photo_unreadable");pending.push(x)}
+   guard((await local("io",{action:"download",list:inputs})).ok,"download_stage");
+   const result=await local("result");
+   guard(result.length===inputs.length&&result.every((r,j)=>r.hash===inputs[j].hash),"batch_mismatch");
+   for(const x of result){guard(!x.error&&x.preview,"photo_unreadable");previews[x.hash]=x.preview;delete x.preview;pending.push(x)}
   }
   pending.sort((a,b)=>a.time.localeCompare(b.time));
+  store("pfcPreviews",previews);
   store("pfcBatch",{until:state.until,photos:pending});
   text({newPhotos:pending.length,skipped:list.length-pending.length,days:[...new Set(pending.map(x=>x.day))]});
   if(pending.length){
@@ -122,7 +126,7 @@ async function scan(){
   }
  }catch(e){await stop();throw e}
 }
-async function stop(){if(load("pfcActive")){await local("stop");store("pfcActive",false)}}
+async function stop(){store("pfcPreviews",null);if(load("pfcActive")){await local("stop");store("pfcActive",false)}}
 function complete(rows){
  if(!rows.length)return false;
  const n=rows[0]["明細数"],pid=rows[0]["写真ID"];
@@ -150,12 +154,32 @@ function stats(rows,day){
  return {total,accepted,estimated,hold}
 }
 
-async function attachment(x,masks){
- const r=await notion("notion_create_file_upload",{filename:"meal.jpg",content_type:"image/jpeg"});
- const id=r.file_upload_id||r.id;
- guard(id&&r.upload_url&&r.upload_headers,"upload_unavailable");
- await local("io",{action:"upload",hash:x.hash,url:r.upload_url,headers:r.upload_headers,masks});
- return [{type:"file_upload",file_upload:{id}}]
+function linkIndex(rows,todo){
+ const groups=new Map(),days={};
+ for(const row of rows){
+  const pid=row["写真ID"];
+  if(!/^codex-[0-9a-f]{64}$/.test(pid))continue;
+  if(!groups.has(pid))groups.set(pid,[]);
+  groups.get(pid).push(row)
+ }
+ for(const group of groups.values()){
+  if(!complete(group)||!group.every(r=>r["取込完了"]==="__YES__"))continue;
+  for(const r of group){
+   const day=r["date:集計日:start"],url=r["写真リンク"];
+   if(!Object.hasOwn(todo,day)||!["採用","暫定"].includes(r["状態"])||!url||!r["取込情報"]?.endsWith(" / Dropboxリンク"))continue;
+   const urls=days[day]??=[];
+   if(!urls.includes(url))urls.push(url)
+  }
+ }
+ return days
+}
+async function prepareLinks(todo){
+ try{
+  const days=linkIndex(await query(log),todo);
+  if(!Object.keys(days).length)return;
+  const reply=await local("io",{action:"link_index",days});
+  guard(reply.ok,"link_index")
+ }catch{text({photoLinks:"link_index_pending"})}
 }
 function properties(x,d,i,n){
  const pid="codex-"+x.hash;
@@ -182,20 +206,20 @@ async function savePhoto(x,d){
  guard(d&&Array.isArray(d.items)&&d.items.length>0&&d.items.length<=30,"decision");
  const all=d.items.map((item,i)=>properties(x,item,i,d.items.length));
  guard(old.every(o=>o["明細数"]===all.length&&all.some(p=>p["明細ID"]===o["明細ID"]&&p["料理名"]===o["料理名"])),"changed_incomplete");
+ const preview=action==="rehearse"?x.sampleLink:load("pfcPreviews")?.[x.hash];
+ guard(typeof preview==="string"&&preview.startsWith("https://www.dropbox.com/preview/"),"link_missing");
+ for(const p of all){p["写真リンク"]=preview;p["取込情報"]+=" / Dropboxリンク"}
  const missing=all.filter(p=>!old.some(o=>o["明細ID"]===p["明細ID"]));
  if(missing.length){
-   if(d.photo===true&&!old.length){
-     try{const assets=await attachment(x,d.masks||[]);missing[0]["写真"]=assets}
-     catch{missing[0]["取込情報"]+=" / 写真添付未完了";text("写真添付に失敗。非公開参照で継続")}
-   }
    pageCache=null;const inserted=await notion("notion_create_pages",{parent:{data_source_id:log},pages:missing.map(properties=>({properties}))});
    guard(inserted.pages?.length===missing.length,"creation_unknown")
  }
  const allRows=await read();
  guard(complete(allRows),"incomplete");
+ guard(allRows.every(r=>!r["取込情報"]?.endsWith(" / Dropboxリンク")||r["写真リンク"]===preview),"link_changed");
  for(const p of missing){
   const row=allRows.find(r=>r["明細ID"]===p["明細ID"]);
-  guard(row&&row["date:集計日:start"]===x.day&&row["料理名"]===p["料理名"]&&row["倍率"]===p["倍率"]&&row["状態"]===p["状態"]&&keys.every(k=>(row["基準"+k]??null)===(p["基準"+k]??null)),"readback")
+  guard(row&&row["写真リンク"]===preview&&row["date:集計日:start"]===x.day&&row["料理名"]===p["料理名"]&&row["倍率"]===p["倍率"]&&row["状態"]===p["状態"]&&keys.every(k=>(row["基準"+k]??null)===(p["基準"+k]??null)),"readback")
  }
  for(const row of allRows)if(row["取込完了"]!=="__YES__")await patch(row,{"取込完了":"__YES__"});
  const final=await read();
@@ -214,7 +238,8 @@ async function diary(todo,mode){
   const match=out.match(/PFC_RESULT ([^\r\n]+)/);
   guard(a.exit_code===0&&match,"diary_runner");
   const status=JSON.parse(match[1]);
-  text({diary:status});
+  const {_links,...nutrition}=status;
+  text({diary:nutrition,...(_links?{photoLinks:_links}:{})});
   guard(Object.keys(todo).every(day=>["verified","synced","cleared","untracked","unchanged",...(mode==="plan"?["ready"]:[])].includes(status[day])),"diary_pending")
 }
 async function syncExisting(mode){
@@ -268,6 +293,7 @@ async function finish(){
   const todo={};
   for(let n=0;n<=31;n++)days.add(dayAt(Date.parse(batch.until)-n*86400000));
   for(const day of days)await reconcile(day,batch.until,todo);
+  await prepareLinks(todo);
   await diary(todo,"publish");
   await local("checkpoint",{until:fail?null:batch.until,hashes});
   text({received:batch.photos.length,added,failed:fail,updated:!fail});
@@ -275,7 +301,7 @@ async function finish(){
  }finally{await stop()}
 }
 if(action==="rehearse"){
-const rows=[],x={hash:"0".repeat(64),day:dayAt(Date.now()),source:"EXIF",time:new Date().toISOString()},d={items:[[550,50,10,65],[75,6.5,5.2,0.2]].map((v,i)=>({name:"sample"+i,v,portion:"1",reason:"test",basis:"推定"}))};
+const rows=[],x={hash:"0".repeat(64),sampleLink:"https://www.dropbox.com/preview/2001_meal/example.jpg",day:dayAt(Date.now()),source:"EXIF",time:new Date().toISOString()},d={items:[[550,50,10,65],[75,6.5,5.2,0.2]].map((v,i)=>({name:"sample"+i,v,portion:"1",reason:"test",basis:"推定"}))};
 let inserts=0,crash=true;
 notion=async(method,args)=>{
  if(method==="query_data_sources")return {results:rows.map(x=>({...x}))};
@@ -294,15 +320,22 @@ notion=async(method,args)=>{
 };
 try{await savePhoto(x,d)}catch(e){guard(e.message==="lost","interruption")}
 guard(rows.length===1&&stats(rows).accepted===0,"partial");
+const today={[x.day]:true};
+guard(!linkIndex(rows,today)[x.day],"partial_links");
 pageCache=null;
 guard(await savePhoto(x,d)===1,"resume");
 guard(await savePhoto(x,d)===0&&inserts===2,"duplicate");
+guard(rows.every(r=>r["写真リンク"]===x.sampleLink&&!r["写真"]),"private_links");
+const shared=linkIndex(rows,today)[x.day];
+guard(shared?.length===1&&shared[0]===x.sampleLink,"dedup_links");
+guard(!linkIndex(rows.map(r=>({...r,"取込情報":"Codex / EXIF"})),today)[x.day],"legacy_links");
 await reconcile(x.day,x.time);guard(rows[0]["日次集計"].startsWith("625 kcal"),"total");
 pageCache=null;rows[0]["倍率"]=.5;
 await reconcile(x.day,x.time);guard(rows[0]["日次集計"].startsWith("350 kcal"),"half");
 rows[0]["修正Kcal"]=0;pageCache=null;await reconcile(x.day,x.time);guard(rows[0]["日次集計"].startsWith("75 kcal"),"zero");
 pageCache=null;rows[0]["状態"]="除外";rows[1]["状態"]="除外";await reconcile(x.day,x.time);guard(!rows[0]["日次集計"],"exclude");
-text({inserts,final:rows.length,verified:true});return
+guard(!linkIndex(rows,today)[x.day],"excluded_links");
+text({inserts,final:rows.length,verified:true,privateLinks:true});return
 }
 // Explicit offline-operator recovery. Read Notion only, rebuild the local de-dup list.
 if(action==="recover"){

@@ -7,15 +7,13 @@ import re
 import sys
 import time
 from datetime import timedelta
-from io import BytesIO
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 root = Path(__file__).resolve().parent
 sys.path.insert(0, str(root / "lib"))
 from domain import JST, Hold, date_for, prepare, require
 from intake import drop_hash, now, request
-from PIL import Image
 
 cache = root / "work"
 cache.mkdir(exist_ok=True)
@@ -35,6 +33,8 @@ def write(obj):
 
 
 def tidy():
+    (cache / "photo-result.json").unlink(missing_ok=True)
+    (cache / "meal-links.json").unlink(missing_ok=True)
     for f in cache.glob("*.jpg"):
         if re.fullmatch("[a-f0-9]{64}.jpg", f.name) and f.resolve().parent == cache:
             f.unlink()
@@ -76,6 +76,7 @@ def photo(data):
     return {
         "hash": h,
         "received": data["server"],
+        "preview": private_preview(data["path"]),
         "staged_sha256": hashlib.sha256(img).hexdigest(),
         "time": t.astimezone(JST).isoformat(timespec="seconds"),
         "source": why,
@@ -83,37 +84,22 @@ def photo(data):
     }
 
 
-def upload(data):
-    p = file(data["hash"])
-    u = data["url"]
-    host = allowed(u)
+def private_preview(path):
+    """Use the account web viewer. Never persist a temporary or shared URL."""
+    match = re.fullmatch(r"/([0-9]{4}_meal)/([^/\\\x00-\x1f\x7f]+)", path, re.ASCII)
     require(
-        host
-        in (
-            "api.notion.com",
-            "api.notion.so",
-            "mcp.notion.com",
-            "www.notion.so",
-            "www.notion.com",
-            "mcp.notion.so",
-        )
-        or host.endswith(".notion.com"),
-        "upload_host",
+        match and re.search(r"\.(?:jpe?g|heic|heif|png|webp)$", path, re.IGNORECASE),
+        "path",
     )
-    with Image.open(p) as im:
-        require(not im.getexif(), "metadata")
-        for a, b, x, y in data.get("masks", []):
-            require(0 <= a < x <= im.width and 0 <= b < y <= im.height, "mask")
-            im.paste((0, 0, 0), (a, b, x, y))
-        im.info.clear()
-        buf = BytesIO()
-        im.save(buf, format="JPEG", quality=85)
-    request(
-        "POST",
-        u,
-        headers=data["headers"],
-        files={"file": ("meal.jpg", buf.getvalue(), "image/jpeg")},
-    )
+    url = "https://www.dropbox.com/preview/" + match[1] + "/" + quote(match[2], safe="")
+    require(len(url) <= 2000, "preview_length")
+    return url
+
+
+def stage_links(days):
+    require(lock.is_file() and isinstance(days, dict), "inactive")
+    with (cache / "meal-links.json").open("x", encoding="utf8") as f:
+        json.dump(days, f, ensure_ascii=True)
     return {"ok": True}
 
 
@@ -133,17 +119,29 @@ def main(action):
         tidy()
         lock.unlink(missing_ok=True)
         return {"ok": True}
+    # Windows terminals can insert control characters into long output lines.
+    # Keep credentials on hidden stdin. Return metadata once over a normal pipe.
+    result = cache / "photo-result.json"
+    if action == "result":
+        require(lock.is_file() and result.resolve() == result, "inactive")
+        out = json.loads(result.read_text(encoding="utf8"))
+        result.unlink()
+        return out
     if action == "io":
+        require(lock.is_file(), "inactive")
         obj = json.loads(getpass.getpass("private-input:"))
-        if obj["action"] == "upload":
-            return upload(obj)
+        if obj["action"] == "link_index":
+            return stage_links(obj["days"])
+        require(obj["action"] == "download", "unknown_io")
         out = []
         for x in obj["list"]:
             try:
                 out.append(photo(x))
             except (Hold, OSError, ValueError, KeyError, TypeError) as e:
                 out.append({"error": type(e).__name__, "hash": x["hash"]})
-        return out
+        with result.open("x", encoding="utf8") as f:
+            json.dump(out, f, ensure_ascii=True)
+        return {"ok": True}
     if action == "checkpoint":
         require(lock.exists(), "inactive")
         updates = json.loads(sys.stdin.read())
