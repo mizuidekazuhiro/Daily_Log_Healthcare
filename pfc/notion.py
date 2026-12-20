@@ -174,8 +174,14 @@ class Notion:
 
     def props(self, db, ds, name):
         info = self.call("databases/" + uid(db))
+        # A database embedded directly in a page can identify that same page
+        # as a block. Never walk up to a different ancestor or match by title.
+        parent = info["parent"]
+        kind = parent.get("type")
         require(
-            uid(info["parent"]["page_id"]) == uid(self.c["parent"])
+            kind in ("page_id", "block_id")
+            and set(parent).intersection({"page_id", "block_id"}) == {kind}
+            and uid(parent[kind]) == uid(self.c["parent"])
             and title(info) == name
             and [uid(i["id"]) for i in info["data_sources"]] == [uid(ds)],
             "wrong_database",
