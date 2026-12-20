@@ -95,3 +95,65 @@ def week():
             finally:
                 j.db.close()
     return {"simulated_days": 7, "observed_days": 0, "paid_calls": 0, "daily": daily}
+
+
+def stability(directory, clock=now):
+    """One local observation per actual JST date; no cloud integrations or scheduler."""
+    import json
+    from unittest.mock import patch
+
+    from domain import JST
+    from intake import dump
+    from job import exclusive
+
+    require(directory is not None, "stability_path")
+    root = directory.resolve()
+    require(
+        not (root / "meal.sqlite3").exists() and not (root / "pfc.json").exists(),
+        "isolated_only",
+    )
+    root.mkdir(parents=True, exist_ok=True)
+    with exclusive(root / "stability.lock"):
+        at = clock().astimezone(JST)
+        day = at.date()
+        path = root / ("check-" + day.isoformat() + ".json")
+        if not path.exists():
+            with patch(
+                "requests.Session.request", side_effect=AssertionError("network")
+            ) as network:
+                result = week()
+                require(
+                    not network.called
+                    and all(not row["production_writes"] for row in result["daily"]),
+                    "network",
+                )
+            record = {
+                "date": day.isoformat(),
+                "at": at.isoformat(),
+                "kind": "local-synthetic",
+                "result": "pass",
+                "external_calls": 0,
+                "scenario_count": len(result["daily"]),
+            }
+            with path.open("x", encoding="utf8") as f:
+                f.write(dump(record))
+        count = 0
+        for i in range(7):
+            d = (day - timedelta(days=i)).isoformat()
+            entry = root / ("check-" + d + ".json")
+            if not entry.is_file():
+                break
+            item = json.loads(entry.read_text(encoding="utf8"))
+            require(
+                item["kind"] == "local-synthetic"
+                and item["result"] == "pass"
+                and item["date"] == d,
+                "stability_record",
+            )
+            count += 1
+        return {
+            "local_consecutive_days": count,
+            "scheduled_verified": False,
+            "connected_shadow_days": 0,
+            "paid_calls": 0,
+        }

@@ -144,3 +144,97 @@ class Official:
             return hit
         except (Hold, KeyError, ValueError, TypeError, OSError):
             return None
+
+
+def approved_page(j, cfg, entry, *, fetch=False):
+    """One fixed, operator-reviewed public nutrition JSON document; no search query."""
+    import json
+    from urllib.parse import urlsplit
+
+    from intake import request
+
+    hosts = cfg["official_hosts"]
+    require(cfg["context"].get("official_pages_enabled") is True, "pages_off")
+    url = entry["url"]
+    require(
+        entry.get("free") is True
+        and source_ok(url, entry["checked"], hosts)
+        and re.fullmatch(r"[a-z0-9-]+(?:\.[a-z0-9-]+)+", urlsplit(url).hostname)
+        and re.fullmatch(r"/[A-Za-z0-9_./-]+", urlsplit(url).path)
+        and re.fullmatch("[0-9a-f]{64}", entry["sha256"]),
+        "page_scope",
+    )
+    key = "public-page:" + digest(dump([url, entry["sha256"]]).encode())
+    document = j.get(key)
+    if not document and fetch:
+        require(cfg["mode"] == "OFF", "offline_only")
+        with request(
+            "GET",
+            url,
+            headers={"Accept": "application/json"},
+            stream=True,
+            timeout=(2, 5),
+        ) as r:
+            require(
+                r.headers["Content-Type"].split(";")[0].strip() == "application/json",
+                "page_type",
+            )
+            raw = r.raw.read(65537, decode_content=True)
+        require(len(raw) <= 65536 and digest(raw) == entry["sha256"], "page_digest")
+        document = json.loads(raw)
+        require(
+            document.get("type") == "nutrition"
+            and document.get("fixed_portion") is True,
+            "no_nutrition",
+        )
+    if not document:
+        return None
+    for k in ("brand", "name", "spec", "country", "version", "unit", "stage"):
+        require(
+            type(document[k]) is str
+            and (k == "stage" or document[k].strip())
+            and len(document[k]) <= 90
+            and not re.search(r"[\x00-\x1f@:/\\]|\d{8,}", document[k]),
+            "page_field",
+        )
+    require(unit(document["unit"]) in ("g", "ml", "個", "包装"), "page_unit")
+    values = {
+        k: num(document[k], MAX[k]) if document.get(k) is not None else None
+        for k in KEYS
+    }
+    require(any(v is not None for v in values.values()), "no_nutrition")
+    item = dict(
+        料理名=document["name"],
+        ブランド=document["brand"],
+        規格=document["spec"],
+        国=document["country"],
+        版=document["version"],
+        単位=document["unit"],
+        調理状態=document["stage"],
+        基準量=num(document["basis"], positive=True),
+        使用中=True,
+        別名="",
+        根拠="公式",
+        出典URL=url,
+        確認日=entry["checked"],
+        **values,
+    )
+    if fetch:
+        j.set(
+            key,
+            {
+                k: document[k]
+                for k in (
+                    "brand",
+                    "name",
+                    "spec",
+                    "country",
+                    "version",
+                    "unit",
+                    "stage",
+                    "basis",
+                )
+            }
+            | values,
+        )
+    return item

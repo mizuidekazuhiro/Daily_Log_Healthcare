@@ -1,6 +1,7 @@
 {
   "mode": "OFF",
   "paid": false,
+  "live_ai": false,
   "trial": true,
   "monthly_yen": 500,
   "trial_yen": 30,
@@ -31,6 +32,8 @@
     "enabled": false,
     "location": false,
     "sources": {},
+    "official_pages_enabled": false,
+    "public_pages": [],
     "shops": []
   },
   "python": ""

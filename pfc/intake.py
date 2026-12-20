@@ -96,6 +96,44 @@ def trial_guard(cfg):
     )
 
 
+def live_requested(cfg):
+    return (
+        cfg.get("mode") == "LIVE"
+        and cfg.get("environment") == "production"
+        and cfg.get("paid") is True
+        and cfg.get("trial") is False
+        and cfg.get("live_ai") is True
+    )
+
+
+def live_source():
+    values = [os.getenv("PFC_DROPBOX_ID"), os.getenv("PFC_DROPBOX_REFRESH")]
+    return digest(dump(values).encode()) if all(values) else None
+
+
+def live_scope(cfg):
+    require(live_requested(cfg), "live_disabled")
+    guard_source(cfg)
+    keys = (
+        "parent",
+        "master_db",
+        "master",
+        "log_db",
+        "log",
+        "health_db",
+        "health",
+        "folder",
+        "start_at",
+        "cutover",
+        "diary_origin",
+    )
+    require(all(cfg.get(k) for k in keys), "live_target")
+    require(live_source(), "live_source")
+    return digest(
+        dump([cfg[k] for k in keys] + [cfg["pricing"]["model"], live_source()]).encode()
+    )
+
+
 class Journal:
     def __init__(self, path, *, initialize=False, free_only=False):
         self.costs_available = True
@@ -200,7 +238,7 @@ class Journal:
             """select count(*),coalesce(sum(paid),0),
             coalesce(sum(case when paid is null then reserved else 0 end),0)
             from costs join state on state.k='attempt:'||costs.id
-            where state.v like ? and costs.id like 'trial:%'""",
+            where state.v like ? and (costs.id like 'trial:%' or costs.id like 'live:%')""",
             ('"' + day + "T%",),
         ).fetchone()
         return {
@@ -236,13 +274,58 @@ class Journal:
         require(row[1] is not None, "invalid_response")
         return validate({"dishes": json.loads(row[1])})
 
+    def allow_live(self, cfg, t):
+        self.check_pin()
+        require(not self.get("halt") and not self.charges()["unsettled"], "ledger_halt")
+        self.set(
+            "live_approval",
+            {
+                "scope": live_scope(cfg),
+                "after": t.isoformat(),
+                "limit": num(cfg["monthly_yen"], 500),
+            },
+        )
+
+    def check_live(self, id, cfg, t):
+        require(re.fullmatch("live:[0-9a-f]{64}", id), "live_id")
+        self.check_pin()
+        approval = self.get("live_approval")
+        require(
+            approval
+            and approval["scope"] == live_scope(cfg)
+            and num(cfg["monthly_yen"], 500) <= approval["limit"],
+            "live_permission",
+        )
+        require(
+            self.get("budget_denied:" + id, t.strftime("%Y-%m")) == t.strftime("%Y-%m"),
+            "prior_budget",
+        )
+        row = self.db.execute(
+            "select meta,stage from photos where id=?", ("LIVE:" + id[5:],)
+        ).fetchone()
+        require(row and row[1] in ("new", "waiting", "retry"), "live_photo")
+        meta = json.loads(row[0])
+        arrival = timestamp(meta["server_modified"])
+        require(
+            meta["content_hash"] == id[5:]
+            and meta.get("origin") == live_source()
+            and arrival > timestamp(approval["after"])
+            and timedelta(0) <= t - arrival <= timedelta(hours=26),
+            "outside_approval",
+        )
+        require(os.getenv("PFC_LIVE_OPENAI_KEY"), "live_key")
+
     def reserve(self, id, cfg, t):
         # All amounts are integer micro-yen. No automatic re-dispatch after an ambiguous result.
         r = cfg["pricing"]
-        require(cfg.get("paid") is True and cfg.get("trial") is True, "disabled")
-        if not id.startswith("mock:"):
-            trial_guard(cfg)
-            self.check_pin()
+        live = id.startswith("live:")
+        if live:
+            self.check_live(id, cfg, t)
+        else:
+            require(cfg.get("paid") is True and cfg.get("trial") is True, "disabled")
+            if not id.startswith("mock:"):
+                trial_guard(cfg)
+                self.check_pin()
         t = t.astimezone(JST)
         require(
             r["model"] == "gpt-5.6-luna"
@@ -273,7 +356,15 @@ class Journal:
             cached = self.cached(id)
             if cached is not None:
                 return cached
-            if id.startswith("trial:"):
+            if live or id.startswith("trial:"):
+                h = id.split(":")[-1]
+                other = ("trial:" if live else "live:") + h
+                require(
+                    not self.db.execute(
+                        "select 1 from costs where id=?", (other,)
+                    ).fetchone(),
+                    "other_mode",
+                )
                 require(
                     not self.db.execute(
                         "select 1 from costs where id=?", (id.split(":")[-1],)
@@ -294,10 +385,10 @@ class Journal:
             scope = (
                 "id like 'mock:%'" if id.startswith("mock:") else "id not like 'mock:%'"
             )
-            for where, args, cap in [
-                ("month=?", (month,), limit),
-                ("1=1", (), trial_limit),
-            ]:
+            caps = [("month=?", (month,), limit)]
+            if not live:
+                caps.append(("id not like 'live:%'", (), trial_limit))
+            for where, args, cap in caps:
                 used = self.db.execute(
                     "select coalesce(sum(coalesce(paid,reserved)),0) from costs where "
                     + scope
@@ -317,8 +408,10 @@ class Journal:
                 self.advance_pin()
         return None
 
-    def infer(self, id, image, cfg, api, clock=None):
-        if api is ai:
+    def infer(self, id, image, cfg, api, clock=None, *, stats=None):
+        if api is ai and id.startswith("live:"):
+            self.check_live(id, cfg, (clock or now)())
+        elif api is ai:
             trial_guard(cfg)
             require(re.fullmatch(r"trial:[a-f0-9]{64}", id), "trial_id")
             self.check_pin()
@@ -359,7 +452,9 @@ class Journal:
         cached = self.reserve(id, cfg, (clock or now)())
         if cached is not None:
             return cached
-        response = api(body)
+        if stats is not None:
+            stats["new_inferences"] += 1
+        response = ai(body, live=True) if id.startswith("live:") else api(body)
         i = response["usage"]["input_tokens"]
         o = response["usage"]["output_tokens"]
         if type(i) != int or type(o) != int or not (0 < i <= 8192 and 0 <= o <= 2048):
@@ -396,12 +491,15 @@ def cost(r, i, o):
     )
 
 
-def ai(body):
+def ai(body, *, live=False):
     return request(
         "POST",
         "https://api.openai.com/v1/responses",
         json=body,
-        headers={"Authorization": "Bearer " + os.environ["PFC_OPENAI_KEY"]},
+        headers={
+            "Authorization": "Bearer "
+            + os.environ["PFC_LIVE_OPENAI_KEY" if live else "PFC_OPENAI_KEY"]
+        },
     ).json()
 
 
@@ -499,9 +597,18 @@ def collect(j, box, cfg, t, stats=None, namespace=None):
         folder = cfg["folder"].format(year=year)
         key = prefix + "cursor" + folder
         cursor = j.get(key)
-        if shadow and not cursor:
+        if not cursor:
             require(not j.get(key + ":lost"), "cursor_lost")
-            cursor = box.baseline(folder)
+        if not cursor and (
+            shadow
+            or (live_requested(cfg) and year <= timestamp(armed).astimezone(JST).year)
+        ):
+            try:
+                cursor = box.baseline(folder)
+            except Hold as exc:
+                if not shadow and str(exc) == "http_409" and year < t.year:
+                    continue
+                raise
             require(isinstance(cursor, str) and cursor, "cursor")
             j.set(key, cursor)
             continue
@@ -510,7 +617,7 @@ def collect(j, box, cfg, t, stats=None, namespace=None):
                 page = box.page(folder, cursor)
             except Hold as exc:
                 if str(exc) == "http_409" and cursor:
-                    if shadow:
+                    if shadow or live_requested(cfg):
                         j.set(key + ":lost", True)
                     j.set(key, None)
                 if str(exc) == "http_409":
@@ -518,14 +625,13 @@ def collect(j, box, cfg, t, stats=None, namespace=None):
                         failures.append("folder_or_cursor")
                     break
                 raise
-            if shadow:
+            if shadow or live_requested(cfg):
                 for entry in page["entries"]:
                     require(
-                        entry.get("path_lower")
-                        == TEST_FOLDER + "/" + entry["name"].lower()
+                        entry.get("path_lower") == folder + "/" + entry["name"].lower()
                         and not re.search(r"[/\\]", entry["name"])
                         and not entry.get("sharing_info"),
-                        "test_entry",
+                        "test_entry" if shadow else "live_entry",
                     )
             for f in page["entries"]:
                 if f[".tag"] != "file" or Path(f["name"]).suffix.lower() not in (
@@ -552,6 +658,8 @@ def collect(j, box, cfg, t, stats=None, namespace=None):
                         "content_hash",
                     )
                 }
+                if live_requested(cfg):
+                    meta["origin"] = live_source()
                 h = meta["content_hash"]
                 require(
                     isinstance(h, str) and re.fullmatch("[0-9a-f]{64}", h), "file_hash"

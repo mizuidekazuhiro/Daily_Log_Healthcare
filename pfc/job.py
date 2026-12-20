@@ -3,13 +3,14 @@
 import argparse
 import json
 import os
+import re
 import sys
 from contextlib import contextmanager
 from pathlib import Path
 
 from domain import prepare, require
 from evaluate import replay, validate_reference
-from intake import Journal, ai, drop_hash, dump, now, trial_guard
+from intake import Journal, ai, drop_hash, dump, live_requested, now, trial_guard
 from notion import Notion, log, master
 from pipeline import Pipeline, reason
 
@@ -43,6 +44,7 @@ def trial(j, cfg, fixture, ref):
     key = "trial:" + h
     try:
         cached = j.cached(key)
+        replayed = cached is not None
         if cached is None:
             require(os.getenv("PFC_OPENAI_KEY"), "no_key")
             image, _, _ = prepare(raw, {"server_modified": now().isoformat()})
@@ -57,6 +59,8 @@ def trial(j, cfg, fixture, ref):
     return {
         "dishes": len(cached),
         "charges": j.charges(),
+        "new_inferences": int(not replayed),
+        "cache_replays": int(replayed),
         "resends": j.get("trial_replays:" + h, 0),
     }
 
@@ -73,10 +77,16 @@ def main():
             "trial",
             "status",
             "bind-billing",
+            "authorize-live",
+            "revoke-live",
             "evaluate",
             "image-id",
             "rehearse",
+            "stability",
             "compare-context",
+            "compare-products",
+            "shadow-result",
+            "import-public-page",
         ],
     )
     parser.add_argument("--config", type=Path)
@@ -86,11 +96,23 @@ def main():
     parser.add_argument("--image-id")
     parser.add_argument("--legacy", action="store_true")
     parser.add_argument("--with-test-masters", action="store_true")
+    parser.add_argument("--approve-new-photos", action="store_true")
+    parser.add_argument("--stability-dir", type=Path)
     opts = parser.parse_args()
+    if opts.action == "compare-products":
+        from product_rehearsal import compare
+
+        print(dump(compare()))
+        return 0
     if opts.action == "compare-context":
         from context_rehearsal import comparison
 
         print(dump(comparison()))
+        return 0
+    if opts.action == "stability":
+        from rehearsal import stability
+
+        print(dump(stability(opts.stability_dir)))
         return 0
     if opts.action == "rehearse":
         from rehearsal import week
@@ -132,6 +154,32 @@ def main():
                 j.db.execute("pragma quick_check").fetchone() == ("ok",),
                 "ledger_invalid",
             )
+            if opts.action == "authorize-live":
+                require(
+                    opts.approve_new_photos and live_requested(cfg), "live_permission"
+                )
+                j.allow_live(cfg, now())
+                return 0
+            if opts.action == "revoke-live":
+                j.set("live_approval", None)
+                return 0
+            if opts.action == "import-public-page":
+                from official import approved_page
+
+                pages = cfg["context"]["public_pages"]
+                require(cfg["mode"] == "OFF" and len(pages) == 1, "offline_only")
+                approved_page(j, cfg, pages[0], fetch=True)
+                return 0
+            if opts.action == "shadow-result":
+                require(
+                    cfg["mode"] == "SHADOW"
+                    and cfg["environment"] == "test"
+                    and re.fullmatch(r"[a-f0-9]{64}", opts.image_id or ""),
+                    "shadow_only",
+                )
+                keys = j.keys("SHADOW:comparison:shadow-v2-" + opts.image_id + "-")
+                print(dump({"comparisons": [j.get(key) for key in sorted(keys)]}))
+                return 0
             if opts.action == "status":
                 print(
                     dump(
@@ -188,7 +236,7 @@ def main():
                     )
                 )
                 return 0
-            require(cfg.get("paid") is False, "trial_cli_only")
+            require(cfg.get("paid") is False or live_requested(cfg), "trial_cli_only")
             p = Pipeline(j, cfg)
             errors = p.run()
             report = p.report(errors)

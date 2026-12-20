@@ -20,7 +20,17 @@ from domain import (
     total,
     unit,
 )
-from intake import Dropbox, collect, dump, guard_source, now, request
+from intake import (
+    Dropbox,
+    ai,
+    collect,
+    drop_hash,
+    dump,
+    guard_source,
+    live_requested,
+    now,
+    request,
+)
 from meal_context import MealContext
 from notion import Notion, equals
 
@@ -61,12 +71,12 @@ def classify_dishes(dishes, masters, hosts, lookup=None):
 
 
 class Pipeline:
-    def __init__(self, j, c, n=None, clock=now, send=diary, infer=None):
+    def __init__(self, j, c, n=None, clock=None, send=diary, infer=None):
         self.j, self.c, self.n, self.clock, self.send, self.api = (
             j,
             c,
             n,
-            clock,
+            clock or now,
             send,
             infer,
         )
@@ -120,10 +130,34 @@ class Pipeline:
                 pass
         if self.api is not None:
             dishes = self.j.infer(h, image, self.c, self.api, self.clock)
-        else:
-            require(self.c["mode"] == "SHADOW", "disabled")
+        elif self.c["mode"] == "SHADOW":
             dishes = self.j.cached("trial:" + h)
             require(dishes is not None, self.j.get("blocked:" + h) or "awaiting_trial")
+            self.stats["cache_replays"] += 1
+        else:
+            key = "live:" + h
+            dishes = self.j.cached(key)
+            if dishes is None:
+                require(live_requested(self.c), "disabled")
+                try:
+                    dishes = self.j.infer(
+                        key, image, self.c, ai, self.clock, stats=self.stats
+                    )
+                except Exception as exc:  # noqa: BLE001 - retain the ID and never resubmit an ambiguous request
+                    code = reason(exc)
+                    row = self.j.db.execute(
+                        "select paid from costs where id=?", (key,)
+                    ).fetchone()
+                    if row is not None and row[0] is not None:
+                        raise Hold("invalid_response") from None
+                    if code == "budget":
+                        self.j.set(
+                            "budget_denied:" + key, self.clock().strftime("%Y-%m")
+                        )
+                    self.j.set("live_blocked:" + h, "unsettled" if row else code)
+                    raise Hold("unsettled" if row else code) from None
+            else:
+                self.stats["cache_replays"] += 1
         require(dishes, "non_food")
         self.observed = dishes
         return classify_dishes(dishes, self.masters, self.c["official_hosts"])
@@ -146,6 +180,7 @@ class Pipeline:
                 if stage == "held":
                     raise Hold(why)
                 try:
+                    require(drop_hash(raw) == h, "revision")
                     image, when, basis = prepare(raw, meta, local_gps=gps)
                 except (OSError, ValueError, TypeError, RuntimeError, SyntaxError):
                     raise Hold("decode") from None
@@ -170,7 +205,9 @@ class Pipeline:
                 if code == "transport_unknown":
                     j.mark(self.key(h), "waiting", "unsettled")
                     return
-                if code == j.get("blocked:" + h) or code in (
+                if code == j.get(
+                    ("live_blocked:" if cfg["mode"] == "LIVE" else "blocked:") + h
+                ) or code in (
                     "awaiting_trial",
                     "unsettled",
                     "disabled",
@@ -435,6 +472,8 @@ class Pipeline:
             "new": 0,
             "inserted": 0,
             "production_writes": 0,
+            "cache_replays": 0,
+            "new_inferences": 0,
         }
         require(
             self.ns == ("mock:" if self.api else "") + cfg["mode"] + ":",
@@ -442,7 +481,7 @@ class Pipeline:
         )
         guard_source(cfg)
         if not self.api:
-            require(cfg.get("paid") is False, "trial_cli_only")
+            require(cfg.get("paid") is False or live_requested(cfg), "trial_cli_only")
         identity = [
             cfg[k]
             for k in (
@@ -465,7 +504,7 @@ class Pipeline:
         self.context = None
         self.stats.update(context_skipped=0, context_notes=0)
         opts = cfg.get("context")
-        if isinstance(opts, dict) and opts.get("enabled") is True and opts.get("shops"):
+        if isinstance(opts, dict) and opts.get("enabled") is True:
             try:
                 self.context = MealContext(self)
             except Exception:  # noqa: BLE001

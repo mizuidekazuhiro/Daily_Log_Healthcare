@@ -5,6 +5,8 @@ from datetime import timedelta
 from context_source import ContextReader
 from domain import JST, KEYS, require, timestamp
 from notion import Notion, equals
+from official import approved_page
+from products import catalog, proposal
 from store_match import coarse_gps, rank
 
 
@@ -65,6 +67,7 @@ class MealContext:
             if self.location
             else {
                 "expenses": mock.get("expenses", []),
+                "shared": mock.get("shared", False),
                 "_unavailable": mock.get("_unavailable"),
             }
         )
@@ -83,9 +86,9 @@ class MealContext:
         key = self.p.key("match:" + when.astimezone(JST).date().isoformat())
         bucket = self.p.j.get(key, {})
         bucket[h] = {
-            "dishes": [
-                {"name": d["name"], "brand": d.get("brand", "")} for d in dishes
-            ],
+            "dishes": dishes
+            if self.p.c["mode"] == "SHADOW"
+            else [{"name": d["name"], "brand": d.get("brand", "")} for d in dishes],
             "basis": basis,
             "ids": ids,
             "previous": {},
@@ -138,27 +141,39 @@ class MealContext:
         )
         by_id = {r["明細ID"]: r for r in rows}
         data = None
+        if p.masters is None:
+            p.masters = p.n.masters()
+        masters = list(p.masters)
+        if self.options.get("official_pages_enabled") is True:
+            for page in self.options.get("public_pages", []):
+                product = approved_page(p.j, p.c, page)
+                if product:
+                    masters.append(product)
+        shops = catalog(self.options.get("shops", []), masters, p.c["official_hosts"])
         for i in list(task["ids"]):
             line = lines[i]
             lid = line["明細ID"]
             row = by_id[lid]
             previous = task["previous"].get(lid, "")
             if not unchanged(row, line) or (row.get("理由") or "") != previous:
+                if p.c["mode"] == "SHADOW":
+                    p.j.set(
+                        p.key("comparison:" + lid),
+                        {"accepted": False, "reason": "manual_or_changed"},
+                    )
                 task["ids"].remove(i)
                 continue
             if data is None:
                 data = self.load(when, h)
                 if self.location and self.facts.get(h) and not data.get("_unavailable"):
-                    task["shot"] = coarse_gps(
-                        when, self.options["shops"], data, self.facts[h]
-                    )
+                    task["shot"] = coarse_gps(when, shops, data, self.facts[h])
             if data.get("_unavailable"):
                 p.stats["context_skipped"] += 1
                 if previous or not data.get("expenses"):
                     continue
             hint = rank(
                 task["dishes"][i],
-                self.options["shops"],
+                shops,
                 when,
                 task["basis"],
                 {"expenses": data["expenses"]} if data.get("_unavailable") else data,
@@ -166,6 +181,17 @@ class MealContext:
                 if self.location and not data.get("_unavailable")
                 else None,
             )
+            if p.c["mode"] == "SHADOW":
+                result = proposal(
+                    task["dishes"][i],
+                    line,
+                    hint,
+                    shops,
+                    masters,
+                    p.c["official_hosts"],
+                    shared=bool(data.get("shared")),
+                )
+                p.j.set(p.key("comparison:" + lid), result)
             note = hint["note"] if hint else ""
             if note != previous:
                 if p.c["mode"] == "LIVE":
