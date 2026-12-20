@@ -1,0 +1,12 @@
+# Allow only source and empty templates. Restored directories belong outside Git.
+*
+!.gitignore
+!README.md
+!RUNBOOK.md
+!daily.js
+!stage.py
+!diary_sync.py
+!restore.py
+!settings.example.json
+!test_diary_sync.py
+!verify.ps1
