@@ -693,11 +693,15 @@ index 0000000..3cf242a
 +  return { name, type: "file_upload" as const, file_upload: { id } };
 +}
 diff --git a/workers/src/types.ts b/workers/src/types.ts
-index 217666f..a93233f 100644
+index 217666f..b62355c 100644
 --- a/workers/src/types.ts
 +++ b/workers/src/types.ts
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,10 @@
  export interface Env {
++  PFC_READ_TOKEN?: string;
++  PFC_LOG_SOURCE?: string;
++  DAILY_LOG_DATE_PROP?: string;
++  DAILY_LOG_TITLE_PROP?: string;
 +  PFC_MODE?: string;
 +  PFC_CUTOVER_DATE?: string;
    MEAL_PHOTOS_EXECUTOR?: "github" | "local" | "paused";

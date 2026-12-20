@@ -1,0 +1,30 @@
+{
+  "mode": "OFF",
+  "paid": false,
+  "trial": true,
+  "monthly_yen": 500,
+  "trial_yen": 30,
+  "pricing": {
+    "model": "gpt-5.6-luna",
+    "as_of": "2026-12-20",
+    "valid_days": 30,
+    "usd_per_million_input": 0.2,
+    "usd_per_million_output": 1.2,
+    "yen_per_usd": 160,
+    "margin": 1.25
+  },
+  "start_at": "",
+  "cutover": "",
+  "folder": "/{year}_meal",
+  "environment": "test",
+  "parent": "",
+  "master_db": "",
+  "master": "",
+  "log_db": "",
+  "log": "",
+  "health_db": "",
+  "health": "",
+  "diary_origin": "",
+  "official_hosts": [],
+  "python": ""
+}

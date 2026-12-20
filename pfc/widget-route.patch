@@ -1,0 +1,17 @@
+diff --git a/workers/src/routes.ts b/workers/src/routes.ts
+index 0904f81..bd07579 100644
+--- a/workers/src/routes.ts
++++ b/workers/src/routes.ts
+@@ -1,3 +1,4 @@
++import { mealWidget } from "./services/meal_widget";
+ import type { Env } from "./types";
+ import { handleSupplementsGet } from "./handlers/supplements_get";
+ import { handleSupplementIntakesPost } from "./handlers/supplement_intakes_post";
+@@ -11,6 +12,7 @@ import { routeMealPhotos } from "../../shared/meal-photos-control.mjs";
+
+ export const routeRequest = async (request: Request, env: Env): Promise<Response> => {
+   const { pathname } = new URL(request.url);
++  if (pathname === "/api/meal-pfc/today") return mealWidget(request, env);
+
+   if (pathname.startsWith("/api/daily-log/meal-photos/")) {
+     return routeMealPhotos(request, env);
