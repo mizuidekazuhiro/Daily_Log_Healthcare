@@ -143,7 +143,10 @@ class Search:
         previous = self.j.get(self.action)
         if previous:
             if previous.get("identity") == identity and previous["status"] == "hit":
-                return previous["fact"]
+                from public_index import current
+
+                if current(previous["fact"]["checked"], at.date()):
+                    return previous["fact"]
             return
         key = "catalog-miss:" + self.scope + identity
         if self.j.get(key + ":" + signature, "") > at.isoformat():

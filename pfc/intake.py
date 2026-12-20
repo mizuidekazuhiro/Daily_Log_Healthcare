@@ -48,6 +48,16 @@ def request(method, url, *, timeout=(5, 45), **opts):
     except requests.RequestException:
         raise Hold("transport_unknown") from None
     if not 200 <= r.status_code < 300:
+        if method == "POST" and url == "https://api.openai.com/v1/responses":
+            try:
+                body = r.json()
+            except ValueError:
+                body = None
+            error = Hold("http_" + str(r.status_code))
+            error.observation = dict(
+                body if isinstance(body, dict) else {}, _http=r.status_code
+            )
+            raise error
         raise Hold("http_" + str(r.status_code))
     return r
 
@@ -140,6 +150,7 @@ def live_scope(cfg):
 class Journal:
     def __init__(self, path, *, initialize=False, free_only=False):
         self.costs_available = True
+        self._fresh_reservation = None
         existing = Path(path).exists()
         require(existing != initialize, "ledger_state")
         self.path = Path(path).resolve()
@@ -466,7 +477,134 @@ class Journal:
             )
             if not id.startswith("mock:"):
                 self.advance_pin()
+        self._fresh_reservation = id
         return None
+
+    def observe_usage(self, id, response):
+        """Commit a minimal receipt before parsing text or validating limits."""
+        obj = response if isinstance(response, dict) else {}
+        usage = obj.get("usage")
+        if not isinstance(usage, dict):
+            usage = {}
+        output = obj.get("output")
+
+        def count(x):
+            return x if type(x) is int and -(2**63) < x < 2**63 else None
+
+        inputs = count(usage.get("input_tokens"))
+        outputs = count(usage.get("output_tokens"))
+        calls = (
+            sum(
+                isinstance(v, dict) and v.get("type") == "web_search_call"
+                for v in output
+            )
+            if isinstance(output, list)
+            else None
+        )
+        status = obj.get("status")
+        receipt = {
+            "at": now().isoformat(),
+            "status": status
+            if status in ("completed", "incomplete", "failed", "cancelled")
+            else "unknown",
+            "inputs": inputs,
+            "outputs": outputs,
+            "total": count(usage.get("total_tokens")),
+            "search_calls": calls,
+        }
+        if count(obj.get("_http")):
+            receipt["http"] = obj["_http"]
+        for k in ("id", "model"):
+            value = obj.get(k)
+            if isinstance(value, str):
+                receipt[k + "_hash"] = digest(value.encode())
+        for src, col, field in (
+            ("input_tokens_details", "cached_tokens", "cached"),
+            ("output_tokens_details", "reasoning_tokens", "reasoning"),
+        ):
+            info = usage.get(src)
+            if isinstance(info, dict):
+                receipt[field] = count(info.get(col))
+        with self.db:
+            require(
+                self.db.execute(
+                    "update costs set inputs=?,outputs=? where id=? and paid is null",
+                    (inputs, outputs, id),
+                ).rowcount
+                == 1,
+                "receipt_reservation",
+            )
+            self.db.execute(
+                "insert into state values (?,?)", ("receipt:" + id, dump(receipt))
+            )
+        web = ":web:" in id
+        errors = []
+        if inputs is None or not 0 < inputs <= (WEB_INPUT_LIMIT if web else 8192):
+            errors.append("inputs")
+        if outputs is None or not 0 <= outputs <= WEB_OUTPUT_LIMIT:
+            errors.append("outputs")
+        if calls is None or calls > int(web):
+            errors.append("tool_count")
+        if "http" in receipt:
+            errors.append("http")
+        if (
+            not errors
+            and "total_tokens" in usage
+            and receipt["total"] != inputs + outputs
+        ):
+            errors.append("total")
+        for field, limit in (("cached", inputs), ("reasoning", outputs)):
+            if (
+                field in receipt
+                and receipt[field] is not None
+                and limit is not None
+                and not 0 <= receipt[field] <= limit
+            ):
+                errors.append(field)
+        if errors:
+            self.set("usage_error:" + id, errors)
+            self.set("halt", True)
+            raise Hold("unexpected_usage")
+        return inputs, outputs
+
+    def dispatch(self, id, send):
+        # A transport must never be retried after losing the response.
+        require(self._fresh_reservation == id, "dispatch_denied")
+        self._fresh_reservation = None
+        with self.db:
+            self.db.execute("begin immediate")
+            require(
+                self.db.execute(
+                    "select 1 from costs where id=? and paid is null and reserved>0",
+                    (id,),
+                ).fetchone()
+                and self.get("attempt:" + id)
+                and not self.get("dispatch:" + id)
+                and not self.get("halt")
+                and not self.get("receipt:" + id),
+                "dispatch_denied",
+            )
+            self.db.execute(
+                "insert into state values (?,?)",
+                ("dispatch:" + id, dump(now().isoformat())),
+            )
+        try:
+            response = send()
+        except Exception as exc:
+            if isinstance(exc, Hold) and hasattr(exc, "observation"):
+                self.observe_usage(id, exc.observation)
+            self.set(
+                "transport:" + id,
+                {
+                    "at": now().isoformat(),
+                    "reason": str(exc)
+                    if isinstance(exc, Hold) and re.fullmatch(r"http_\d{3}", str(exc))
+                    else "no_usable_response",
+                },
+            )
+            raise
+        i, o = self.observe_usage(id, response)
+        return response, i, o
 
     def infer(self, id, image, cfg, api, clock=None, *, stats=None):
         if api is ai and id.startswith("live:"):
@@ -514,12 +652,9 @@ class Journal:
             return cached
         if stats is not None:
             stats["new_inferences"] += 1
-        response = ai(body, live=True) if id.startswith("live:") else api(body)
-        i = response["usage"]["input_tokens"]
-        o = response["usage"]["output_tokens"]
-        if type(i) != int or type(o) != int or not (0 < i <= 8192 and 0 <= o <= 2048):
-            self.set("halt", True)
-            raise Hold("unexpected_usage")
+        response, i, o = self.dispatch(
+            id, lambda: ai(body, live=True) if id.startswith("live:") else api(body)
+        )
         paid = cost(cfg["pricing"], i, o)
         result = None
         try:

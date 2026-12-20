@@ -129,7 +129,11 @@ class History(unittest.TestCase):
         self.save(row)
         self.assertEqual(self.line(product())["基準Kcal"], 1)
         self.get.assert_not_called()
-        self.t += timedelta(days=7)
+        for step in (7, 23, 59):
+            self.t += timedelta(days=step)
+            self.assertEqual(self.line(product())["基準Kcal"], 1)
+        self.get.assert_not_called()
+        self.t += timedelta(days=1)
         self.assertEqual(self.line(product())["基準Kcal"], 400)
 
     def test_changed_pack_miss_and_recovery(self):
@@ -335,3 +339,51 @@ class History(unittest.TestCase):
             with self.assertRaises(Hold):
                 PublicTrial(self.j, cfg)
         self.get.assert_not_called()
+
+    def test_mixed_observation_dates_survive_reuse(self):
+        t = self.t
+        row = self.line(product(label=dict.fromkeys(KEYS) | {"Fat": 15}))
+        self.save(row)
+        self.t = t + timedelta(days=29)
+        keep = self.line(product(), "second")
+        self.assertEqual(self.get.call_count, 1)
+        self.assertEqual(keep["確認日"], t.date().isoformat())
+        self.save(keep)
+        self.t = t + timedelta(days=30)
+        self.cfg["catalog_search"] = False
+        mixed = self.line(product(), "third")
+        self.assertIn("Kcal=推定", mixed["根拠"])
+        self.assertIn("Fat=表示", mixed["根拠"])
+        self.assertIsNone(mixed["出典URL"])
+        self.save(mixed)
+        self.t = t + timedelta(days=90)
+        self.assertNotIn("表示", self.line(product(), "fourth")["根拠"])
+        self.cfg["catalog_search"] = True
+        self.assertEqual(self.line(product())["状態"], "暫定")
+
+    def test_full_conflict_invalidates_earlier_generation(self):
+        self.save(self.line(product()))
+        self.line(product(brand="マック", label=dict.fromkeys(KEYS, 1)), "new")
+        self.cfg["catalog_search"] = False
+        self.assertEqual(self.line(product(), "retry")["状態"], "暫定")
+
+    def test_unlimited_personal_master_after_renewal(self):
+        self.p.masters = [
+            dict(
+                bento(),
+                料理名="試作バーガー",
+                ブランド="マクドナルド",
+                規格="1個",
+                単位="個",
+                版="123",
+                国="JP",
+                確認日="2000-01-01",
+            )
+        ]
+        self.cfg["catalog_search"] = False
+        self.line(product(version="改訂疑い"))
+        own = self.line(product(version="123"), "a2")
+        self.assertIn("Kcal=本人", own["根拠"])
+        self.assertEqual(own["基準Kcal"], 550)
+        self.p.masters[0].update(根拠="公式", 出典URL=INDEX[MCD])
+        self.assertEqual(self.line(product(version="123"), "a3")["状態"], "暫定")

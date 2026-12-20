@@ -17,7 +17,7 @@ from web_search import terms
 from web_trial import WebTrial
 
 HOST = "www.matsuyafoods.co.jp"
-URL = "https://" + HOST + "/menu/example.html"
+URL = "https://" + HOST + "/matsuya/menu/example.html"
 LIST = f'<li><a href="{URL}">牛めし｜メニュー</a><div>並盛</div></li>'
 PAGE = """<title>牛めし｜メニュー</title>
 <li><h3>小盛</h3><p>カロリー／299kcal</p></li>
@@ -75,7 +75,7 @@ class General(TestCase):
         self.assertEqual(self.fetch.call_args_list[0].args, (ENGINE,))
         self.assertEqual(
             self.fetch.call_args_list[0].kwargs,
-            {"params": {"p": "site:" + HOST + " 牛めし 並盛 栄養成分 カロリー"}},
+            {"params": {"p": "site:" + HOST + " 松屋 牛めし 並盛 栄養成分 カロリー"}},
         )
         self.assertEqual(self.fetch.call_args_list[1].args, (URL,))
         label = self.line("three", label=dict.fromkeys(KEYS, 8))
@@ -244,3 +244,235 @@ class General(TestCase):
                     "sej",
                 )
             notion.assert_not_called()
+
+    def evidence(self, merchant, status="paid", category="飲食店", shops=()):
+        data = {
+            "expenses": [
+                {
+                    "Merchant": merchant,
+                    "Status": status,
+                    "FamilyCard": False,
+                    "Date": self.t.isoformat(),
+                }
+            ],
+            "locations": [
+                {
+                    "PlaceLabel": merchant,
+                    "PlaceCategory": category,
+                    "Time": self.t.isoformat(),
+                    "Latitude (raw)": "20",
+                    "Longitude (raw)": "120",
+                }
+            ],
+        }
+        self.p.context = SimpleNamespace(
+            options={"shops": shops}, location=True, load=lambda *_: data
+        )
+        d = dict(self.d, brand="")
+        return Products(self.p, "context", (self.t, "EXIF", {})).line(
+            d, resolve(d, [], [])
+        )
+
+    def test_new_chain_and_no_private_query(self):
+        self.assertEqual(self.evidence("松屋 架空北店")["基準Kcal"], 501)
+        self.assertNotIn("架空北店", str(self.fetch.call_args_list))
+        self.assertEqual(self.fetch.call_count, 2)
+
+    def test_independent_merchant_stays_local(self):
+        self.fetch.side_effect = [LIST.replace("牛めし", "架空食堂 牛めし")]
+        self.assertEqual(self.evidence("架空食堂", status="cancelled")["状態"], "暫定")
+        self.assertEqual(self.evidence("架空食堂", category="自宅")["状態"], "暫定")
+        self.fetch.assert_not_called()
+        row = self.evidence("架空食堂")
+        self.assertEqual(row["状態"], "暫定")
+        self.assertIn("公式未確認", row["根拠"])
+        self.assertNotIn("架空食堂", str(row))
+        self.assertEqual(self.fetch.call_count, 1)
+        self.assertEqual(
+            self.fetch.call_args.kwargs["params"]["p"].strip(),
+            "牛めし 並盛 栄養成分 カロリー",
+        )
+        self.assertNotIn(
+            "架空食堂", str(self.j.get(self.p.ns + "public-search:context"))
+        )
+
+    def test_shared_domain_does_not_authorize_other_brand(self):
+        self.fetch.side_effect = [LIST.replace("/matsuya/", "/matsunoya/"), PAGE]
+        self.assertIsNone(self.line()["出典URL"])
+
+    def test_directory(self):
+        from web_search import BRANDS, brand_of
+
+        cfg = json.loads(
+            Path(__file__).with_name("config.example.json").read_text(encoding="utf8")
+        )
+        self.assertTrue(set(BRANDS.values()).issubset(cfg["official_hosts"]))
+        self.assertGreaterEqual(len(BRANDS), 145)
+        for brand, host in BRANDS.items():
+            self.assertEqual(brand_of(brand, cfg), brand)
+            self.assertEqual(terms(cfg, dict(self.d, brand=brand))[1], host)
+        self.assertEqual(brand_of("ﾌｧﾐﾏ", cfg), "ファミリーマート")
+        self.assertFalse(cfg["web_search"])
+
+    def test_convenience_snapshot_bounds(self):
+        from datetime import date
+
+        self.p.history_day = date(2026, 12, 20)
+        params = {
+            "name": "手巻おにぎり ツナマヨネーズ",
+            "brand": "セブンイレブン",
+            "spec": "1個",
+            "unit": "個",
+        }
+        self.fetch.side_effect = None
+        self.fetch.return_value = ""
+        with patch("public_index.official", return_value=True):
+            self.assertEqual(self.line(**params)["基準Kcal"], 258)
+            self.assertEqual(self.p.stats["official_snapshot"], 1)
+            self.fetch.assert_not_called()
+            self.assertIsNone(
+                self.line("other", **dict(params, name="手巻おにぎり 北海道産昆布"))[
+                    "出典URL"
+                ]
+            )
+            self.assertIsNone(self.line("size", **dict(params, spec="2個"))["出典URL"])
+            self.assertIsNone(
+                self.line("label", **params, label=dict.fromkeys(KEYS) | {"Fat": 0})[
+                    "出典URL"
+                ]
+            )
+            self.p.history_day += timedelta(days=30)
+            self.assertIsNone(self.line("expired", **params)["出典URL"])
+        self.assertEqual(self.p.stats["official_snapshot"], 1)
+
+    def reserve_search(self):
+        cfg = dict(
+            self.cfg,
+            paid=True,
+            pricing=dict(CFG["pricing"], as_of=self.t.date().isoformat()),
+        )
+        key = "trial:web:" + "b" * 64
+        with patch("intake.pin_path", return_value=self.j.path.with_suffix(".pin")):
+            self.j.bind()
+            self.j.reserve(key, cfg, self.t, web=True)
+        return key
+
+    def test_receipt_committed_before_tool_count_failure(self):
+        key = self.reserve_search()
+        bad = {
+            "id": "secret",
+            "usage": {
+                "input_tokens": 500,
+                "output_tokens": 21,
+                "input_tokens_details": {"cached_tokens": 10},
+            },
+            "output": [{"type": "web_search_call"}] * 2,
+        }
+        with self.assertRaisesRegex(Hold, "unexpected_usage"):
+            self.j.dispatch(key, lambda: bad)
+        got = self.j.get("receipt:" + key)
+        self.assertEqual(
+            [got[x] for x in ("inputs", "outputs", "cached", "search_calls")],
+            [500, 21, 10, 2],
+        )
+        self.assertNotIn("secret", str(got))
+        self.assertEqual(self.j.charges()["pending_microyen"], 9454720)
+        self.assertEqual(self.j.get("usage_error:" + key), ["tool_count"])
+
+    def test_http_failure_with_usage(self):
+        from intake import request
+
+        key = self.reserve_search()
+        fake = SimpleNamespace(
+            status_code=429,
+            json=lambda: {
+                "usage": {"input_tokens": 100, "output_tokens": 0},
+                "output": [],
+            },
+        )
+        with (
+            patch("requests.Session.request", return_value=fake),
+            self.assertRaisesRegex(Hold, "unexpected_usage"),
+        ):
+            self.j.dispatch(
+                key, lambda: request("POST", "https://api.openai.com/v1/responses")
+            )
+        receipt = self.j.get("receipt:" + key)
+        self.assertEqual((receipt["http"], receipt["inputs"]), (429, 100))
+        self.assertEqual(self.j.charges()["unsettled"], 1)
+
+    def test_usage_discrepancy(self):
+        key = self.reserve_search()
+        with self.assertRaisesRegex(Hold, "unexpected_usage"):
+            self.j.dispatch(
+                key,
+                lambda: {
+                    "output": [],
+                    "usage": {
+                        "input_tokens": 9,
+                        "output_tokens": 2,
+                        "total_tokens": 20,
+                        "output_tokens_details": {"reasoning_tokens": 3},
+                    },
+                },
+            )
+        self.assertEqual(self.j.get("usage_error:" + key), ["total", "reasoning"])
+        self.assertEqual(self.j.charges()["unsettled"], 1)
+
+    def test_customized_context_stays_estimated(self):
+        for flag in ("shared", "customized", "variable"):
+            self.assertEqual(
+                self.evidence("松屋", shops=[{"brand": "松屋", flag: True}])["状態"],
+                "暫定",
+            )
+        self.fetch.assert_not_called()
+
+    def test_unauthorized_term_in_config_not_sent(self):
+        from public_index import public_query
+
+        q = public_query(("非公開名称", HOST, "牛めし", "並盛"))
+        self.assertNotIn("非公開名称", q)
+
+    def test_snapshot_cannot_resurface_after_full_label_change(self):
+        from datetime import date
+
+        self.p.history_day = date(2026, 12, 20)
+        params = {
+            "name": "手巻おにぎり ツナマヨネーズ",
+            "brand": "セブンイレブン",
+            "spec": "1個",
+            "unit": "個",
+        }
+        self.fetch.side_effect = [""]
+        with patch("public_index.official", return_value=True):
+            self.line("new", **params, label=dict.fromkeys(KEYS, 1))
+            self.assertEqual(self.line("next", **params)["状態"], "暫定")
+            self.assertEqual(self.fetch.call_count, 1)
+
+    def test_replay_pending_never_resends(self):
+        key = self.reserve_search()
+
+        def lost():
+            raise Hold("transport_unknown")
+
+        with self.assertRaisesRegex(Hold, "transport_unknown"):
+            self.j.dispatch(key, lost)
+        with self.assertRaisesRegex(Hold, "dispatch_denied"):
+            self.j.dispatch(key, lambda: self.fail("duplicate"))
+        self.assertEqual(self.j.charges()["pending_microyen"], 9454720)
+
+    def test_public_food_aliases(self):
+        cfg = json.loads(
+            Path(__file__).with_name("config.example.json").read_text(encoding="utf8")
+        )
+        for brand, name in [
+            ("ファミマ", "ファミチキ"),
+            ("ローソン", "からあげクン レギュラー"),
+            ("セブンイレブン", "ななチキ"),
+            ("マクドナルド", "ビッグマック"),
+            ("ガスト", "チーズハンバーグ"),
+            ("サイゼリヤ", "ミラノ風ドリア"),
+            ("丸亀製麺", "釜揚げうどん"),
+            ("吉野家", "牛丼"),
+        ]:
+            self.assertIsNotNone(terms(cfg, dict(self.d, name=name, brand=brand)), name)

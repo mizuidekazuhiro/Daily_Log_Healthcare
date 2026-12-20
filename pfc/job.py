@@ -95,6 +95,7 @@ def main():
     parser.add_argument("--test-config", type=Path)
     parser.add_argument("--product", choices=["sej", "matsuya"])
     parser.add_argument("--record-test", action="store_true")
+    parser.add_argument("--history-check", action="store_true")
     parser.add_argument("--index-query", action="store_true")
     parser.add_argument("--index-result", action="store_true")
     parser.add_argument("--apply-test-parent")
@@ -167,6 +168,14 @@ def main():
 
                 require(opts.product and opts.test_config, "test_input")
                 test = json.loads(opts.test_config.read_text(encoding="utf-8-sig"))
+                if opts.history_check:
+                    require(
+                        not (opts.record_test or opts.index_query or opts.index_result)
+                        and j.get("web-trial:" + opts.product),
+                        "existing_test_only",
+                    )
+                    print(dump(WebTrial(j, cfg, test, opts.product).check_history()))
+                    return 0
                 print(
                     dump(
                         WebTrial(j, cfg, test, opts.product).run(

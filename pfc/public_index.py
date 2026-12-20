@@ -2,13 +2,15 @@
 
 import json
 import re
-from datetime import timedelta
+from datetime import date, timedelta
 from html import unescape
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from domain import KEYS, MAX, Hold, norm, num, require, source_ok, stage, unit
 from intake import digest, dump, request
-from web_search import terms
+from store_match import alias
+from web_search import BRANDS, terms
 
 ENGINE = "https://search.yahoo.co.jp/search"
 
@@ -42,25 +44,65 @@ def official(url, host, checked):
     )
 
 
+def shared(query):
+    return list(BRANDS.values()).count(query[1]) > 1
+
+
+def same_chain(query, url, title):
+    brand, host, _, _ = query
+    if not shared(query):
+        return True
+    if host == "www.matsuyafoods.co.jp":
+        return (
+            brand == "松屋"
+            and urlsplit(url).path.startswith("/matsuya/")
+            or (
+                brand != "松屋"
+                and not urlsplit(url).path.startswith("/matsuya/")
+                and named(title, brand)
+            )
+        )
+    return named(title, brand)
+
+
+def named(title, brand):
+    return any(alias(x) == alias(brand) for x in re.split(r"[｜|]| - ", title)[1:])
+
+
 def public_query(query):
     _, host, name, spec = query
     return (
-        "site:"
-        + host
+        (
+            "site:" + host + ("/products/a/item/" if host == "www.sej.co.jp" else "")
+            if host
+            else ""
+        )
         + " "
+        + (query[0] + " " if shared(query) and query[0] in BRANDS else "")
         + name
         + (" " + spec if spec not in ("1個", "1食", "単品") else "")
         + " 栄養成分"
     )
 
 
-def search(query, checked, event):
+def search(query, checked, event, local_name=None):
     _, host, name, _ = query
     html = read(ENGINE, params={"p": public_query(query) + " カロリー"})
     event["index_sha256"] = digest(html.encode())
     results = re.findall(
         r'<li><a href="(https://[^"]+)"[^>]*>(.*?)</a><div>(.*?)</div>', html, re.DOTALL
     )
+    if not host:
+        # No merchant, branch, transaction detail or location in the query.
+        # Only compare in memory. Never follow or adopt an unidentified host.
+        matched = any(
+            local_name
+            and local_name in alias(clean(title))
+            and alias(name) in alias(clean(title))
+            for _, title, _ in results
+        )
+        event["local_match"] = matched
+        return []
     candidates = {
         url
         for url, title, snippet in results
@@ -75,7 +117,12 @@ def search(query, checked, event):
     page = read(url)
     event["page_sha256"] = digest(page.encode())
     titles = re.findall("<title[^>]*>(.*?)</title>", page, re.DOTALL | re.IGNORECASE)
-    require(len(titles) == 1 and title_matches(clean(titles[0]), name), "page_title")
+    require(
+        len(titles) == 1
+        and title_matches(clean(titles[0]), name)
+        and same_chain(query, url, clean(titles[0])),
+        "page_title",
+    )
     return [(url, page)]
 
 
@@ -88,7 +135,11 @@ def indexed(query, checked, text):
         line, _, body = block.strip().partition("\n")
         title, _, url = line.rpartition(" (https://")
         url = "https://" + url.removesuffix(")")
-        if not (title_matches(title, name) and official(url, host, checked)):
+        if not (
+            title_matches(title, name)
+            and official(url, host, checked)
+            and same_chain(query, url, title)
+        ):
             continue
         if not re.search(r"(?m)^# " + re.escape(title.split("｜")[0]) + r"\s*$", body):
             continue
@@ -234,10 +285,49 @@ def extract(page, url, d, checked):
     }
 
 
-def lookup(p, h, d, identity, accept):
+def current(checked, today):
+    return 0 <= (today - date.fromisoformat(checked)).days < 30
+
+
+def snapshot(query, d, today):
+    if (
+        query[1] != "www.sej.co.jp"
+        or query[3] != "1個"
+        or unit(d["unit"]) != "個"
+        or d["version"]
+    ):
+        return
+    pack = json.loads(Path(__file__).with_name("sej.json").read_text(encoding="utf8"))
+    checked = pack["checked"]
+    if not current(checked, today) or query[3] != pack["spec"]:
+        return
+    items = [
+        x
+        for x in pack["items"]
+        if norm(x["name"]).replace(" ", "") == query[2].replace(" ", "")
+    ]
+    if not items or any(
+        x["values"] != items[0]["values"]
+        or not official(x["url"], query[1], checked)
+        or not re.fullmatch(r"/products/a/item/[0-9]+/", urlsplit(x["url"]).path)
+        for x in items
+    ):
+        return
+    return {
+        "basis": 1,
+        "values": {
+            k: num(v, MAX[k]) for k, v in zip(KEYS, items[0]["values"], strict=True)
+        },
+        "checked": checked,
+        "url": items[0]["url"],
+        "sources": dict.fromkeys(KEYS, "公式"),
+    }
+
+
+def lookup(p, h, d, identity, accept, *, local_name=None, revision=False):
     if not (p.c.get("web_search") is True and p.ns in ("LIVE:", "web-trial:")):
         return
-    query = terms(p.c, d)
+    query = terms(p.c, d, anonymous=bool(local_name))
     if not query:
         return
     trial = p.ns == "web-trial:"
@@ -253,13 +343,22 @@ def lookup(p, h, d, identity, accept):
         require(p.api is None and p.c.get("environment") == "production", "web_scope")
         p.j.check_live("live:" + h, p.c, p.clock())
     agent = trial and getattr(p, "index_text", None) is not None
+    today = getattr(p, "history_day", p.clock().date())
+    if not agent and not revision:
+        fact = snapshot(query, d, today)
+        if fact and accept(fact):
+            p.stats["official_snapshot"] = p.stats.get("official_snapshot", 0) + 1
+            return fact
     prefix = p.ns + ("agent-index:" if agent else "public-search:")
     action = prefix + h
     old = p.j.get(action)
     if old:
+        if old.get("identity") == identity:
+            p.stats["previous_web_result"] = old.get("status")
         if (
             old.get("identity") == identity
             and old.get("fact")
+            and current(old["fact"]["checked"], p.clock().date())
             and source_ok(old["fact"]["url"], old["fact"]["checked"], [query[1]])
             and accept(old["fact"])
         ):
@@ -286,7 +385,10 @@ def lookup(p, h, d, identity, accept):
             event["index_sha256"] = digest(p.index_text.encode())
             results = indexed(query, day, p.index_text)
         else:
-            results = search(query, day, event)
+            results = search(query, day, event, local_name)
+            if not query[1]:
+                p.stats["unverified_store_match"] = event["local_match"]
+                raise Hold("unverified_store")
         hits = [extract(text, url, d, day) for url, text in results]
         require(
             hits and all(x["values"] == hits[0]["values"] for x in hits), "ambiguous"

@@ -1,6 +1,7 @@
 """Fixed public inputs, an existing ledger, and isolated rows in the TEST database."""
 
 import uuid
+from datetime import date, timedelta
 
 from domain import KEYS, require, resolve, validate
 from history import Products
@@ -145,6 +146,84 @@ class WebTrial:
         )
         return {k: row[k] for k in KEYS}
 
+    def check_history(self):
+        """Read the two pre-existing test rows. Only age the reuse decision."""
+        require(self.c["web_search"] and self.c["catalog_search"], "search_disabled")
+        source = []
+        for i in ("1", "2"):
+            key = self.ref + "-" + i
+            rows = self.db.records(equals("明細ID", "rich_text", key))
+            require(
+                len(rows) == 1
+                and rows[0]["id"] == self.j.get(key)
+                and not rows[0]["集計日"]
+                and rows[0]["修正保護"]
+                and rows[0]["料理名"] == self.d["name"]
+                and rows[0]["規格"] == self.d["spec"]
+                and rows[0]["状態"] == "採用"
+                and rows[0]["倍率"] == (1 if i == "1" else 0.5)
+                and all(
+                    rows[0]["修正" + k] is None
+                    and rows[0][k] == rows[0]["基準" + k] * rows[0]["倍率"]
+                    for k in KEYS
+                ),
+                "test_readback",
+            )
+            source.append(rows[0])
+        first, half = source
+        checked = date.fromisoformat(first["確認日"])
+        require(all(first[k] / 2 == half[k] for k in KEYS), "test_fraction")
+        checks = {}
+        for days, changed in [
+            (0, False),
+            (7, False),
+            (29, False),
+            (30, False),
+            (7, True),
+        ]:
+            self.history_day = checked + timedelta(days=days)
+            label = "spec" if changed else str(days)
+            d = dict(self.d, fraction=0.5)
+            if changed:
+                d["spec"] = "大盛" if d["spec"] == "並盛" else "2個"
+            key = digest(
+                (
+                    self.ref + "-audit-" + label + "-" + self.clock().date().isoformat()
+                ).encode()
+            )
+            row = self.classify(d, key)
+            use = days < 30 and not changed
+            require(
+                self.stats.get("history_hits", 0) == int(use)
+                and not self.stats.get("product_skips"),
+                "history_mismatch",
+            )
+            if use:
+                require(
+                    not self.stats.get("web_requests")
+                    and not self.stats.get("catalog_searches")
+                    and row["出典URL"] == first["出典URL"]
+                    and all(row["基準" + k] * row["倍率"] == half[k] for k in KEYS),
+                    "additional_search",
+                )
+            else:
+                require(
+                    not self.stats.get("official_snapshot")
+                    and (
+                        self.stats.get("web_requests") == 1
+                        or self.stats.get("previous_web_result")
+                        or self.stats.get("web_cached_miss")
+                    ),
+                    "recheck_missing",
+                )
+            checks[label] = dict(self.stats, state=row["状態"])
+        return {
+            "search_enabled": True,
+            "checks": checks,
+            "half": {k: half[k] for k in KEYS},
+            "charges": self.j.charges(),
+        }
+
     def run(self, record, index_query=False, index_text=None):
         if index_query:
             return {
@@ -161,6 +240,13 @@ class WebTrial:
         line = self.classify(self.d, self.h)
         ev = self.j.get(self.event, {})
         result = {k: v for k, v in ev.items() if k not in ("audit", "identity")}
+        if self.stats.get("official_snapshot"):
+            result = {
+                "status": "local_official",
+                "source": line["出典URL"],
+                "checked": line["確認日"],
+                "values": {k: line["基準" + k] for k in KEYS},
+            }
         result.update(stats=self.stats, charges=self.j.charges())
         if not record:
             return result
@@ -169,8 +255,6 @@ class WebTrial:
             "no_official",
         )
 
-        self.c["web_search"] = False
-        self.c["catalog_search"] = False
         first = self.store(line, 1)
         second = self.classify(
             dict(self.d, fraction=0.5), digest((self.ref + "-2").encode())
@@ -184,6 +268,8 @@ class WebTrial:
         )
         half = self.store(second, 2)
         require(all(half[k] == first[k] / 2 for k in KEYS), "half_failure")
+        self.c["web_search"] = False
+        self.c["catalog_search"] = False
         other = self.classify(
             dict(self.d, name=self.other), digest((self.ref + "-other").encode())
         )
