@@ -148,6 +148,46 @@ class LiveEntry(unittest.TestCase):
         self.assertEqual(self.n.health(date_for(self.t))[1], expected)
         self.assertEqual((self.ai.call_count, len(self.n.rows)), (2, 4))
 
+    def test_general_web_at_photo_entry(self):
+        from test_meal import dish
+        from test_web_search import HOST, LIST, PAGE
+
+        self.c.update(web_search=True, official_hosts=[HOST])
+        self.n.history = lambda _: self.n.rows
+        self.authorize()
+
+        def reply(*args, **kwargs):
+            response = self.transport(*args, **kwargs)
+            observation = dish(
+                "牛めし",
+                brand="松屋",
+                country="JP",
+                spec="並盛",
+                fraction=0.5 if self.n.rows else 1,
+            )
+            response.json.return_value["output"][0]["content"][0]["text"] = dump(
+                {"dishes": [observation]}
+            )
+            return response
+
+        self.ai.side_effect = reply
+        with (
+            patch("public_index.read", side_effect=[LIST, PAGE]) as web,
+            patch("domain.datetime", wraps=type(self.t)) as dt,
+        ):
+            dt.now.side_effect = lambda *_: self.t
+            self.box.add(t=self.t)
+            self.assertEqual(self.entry("run")["web_requests"], 1)
+            self.assertEqual(self.n.daily[date_for(self.t)]["Kcal"], 501)
+            self.t += timedelta(days=1)
+            self.box.add("next", self.t, image(color="blue"))
+            result = self.entry("run")
+            self.assertEqual(result["history_hits"], 1)
+            self.assertNotIn("web_requests", result)
+            self.assertEqual(self.n.daily[date_for(self.t)]["Kcal"], 250.5)
+            self.assertEqual(web.call_count, 2)
+            self.assertEqual(self.ai.call_count, 2)
+
     def test_permission_and_old_queue(self):
         self.box.add(t=self.t)
         self.assertIn(["waiting", "live_permission", 1], self.entry("run")["reasons"])

@@ -1,0 +1,205 @@
+"""Fixed public inputs, an existing ledger, and isolated rows in the TEST database."""
+
+import uuid
+
+from domain import KEYS, require, resolve, validate
+from history import Products
+from intake import digest, now
+from notion import Notion, equals, uid
+from public_index import public_query
+from web_search import terms
+
+SAMPLES = {
+    "sej": (
+        "セブン‐イレブン",
+        "手巻おにぎり ツナマヨネーズ",
+        "1個",
+        "個",
+        "手巻おにぎり 辛子明太子",
+    ),
+    "matsuya": ("松屋", "牛めし", "並盛", "食", "ネギたっぷり旨辛ネギたま牛めし"),
+}
+
+
+class WebTrial:
+    ns = "web-trial:"
+    context = None
+    masters = ()
+    clock = staticmethod(now)
+
+    def __init__(self, j, settings, test, sample):
+        require(
+            settings["mode"] == "OFF"
+            and settings["environment"] == "test"
+            and settings["trial"] is True
+            and settings["paid"] is False,
+            "offline_test",
+        )
+        require(
+            test["mode"] == "SHADOW"
+            and test["environment"] == "test"
+            and test["paid"] is False
+            and test["trial"] is True
+            and digest(
+                "".join(
+                    uid(test[k]) for k in ("parent", "master_db", "log_db")
+                ).encode()
+            )
+            == "be40d880aaf673e051d3b5f214de4a128b090004d131f79896db46aad3fdc45c",
+            "test_target",
+        )
+        self.j = j
+        self.n = self
+        self.db = Notion(test)
+        self.db.verify()
+        self.c = dict(
+            test,
+            web_search=True,
+            catalog_search=True,
+            paid=False,
+            official_hosts=["www.sej.co.jp", "www.matsuyafoods.co.jp"],
+            monthly_yen=min(settings["monthly_yen"], test["monthly_yen"]),
+            trial_yen=min(settings["trial_yen"], test["trial_yen"]),
+        )
+        brand, name, spec, u, self.other = SAMPLES[sample]
+        self.d = {
+            "name": name,
+            "brand": brand,
+            "country": "JP",
+            "spec": spec,
+            "version": "",
+            "unit": u,
+            "amount": 1,
+            "fraction": 1,
+            "basis": 1,
+            "stage": "",
+            "part_of": "",
+            "uncertain": False,
+            "label": dict.fromkeys(KEYS),
+            "estimate": dict.fromkeys(KEYS, 0),
+        }
+        validate({"dishes": [self.d]})
+        self.key = self.ns + sample
+        if not j.get(self.key):
+            j.set(self.key, "web-test-" + uuid.uuid4().hex)
+        self.ref = j.get(self.key)
+        self.h = digest(self.ref.encode())
+        self.event = self.ns + "public-search:" + self.h
+
+    def history(self, d):
+        if self.initial or not self.j.get(self.ref + "-1"):
+            return []
+        return self.db.records(
+            {
+                "and": [
+                    equals("明細ID", "rich_text", self.ref + "-1"),
+                    equals("料理名", "title", d["name"]),
+                    equals("規格", "rich_text", d["spec"]),
+                ]
+            }
+        )
+
+    def known(self, row):
+        return (
+            self.j.get(self.ref + "-1") == row["id"]
+            and row["明細ID"] == self.ref + "-1"
+        )
+
+    def classify(self, d, h):
+        self.stats = {}
+        self.initial = h == self.h
+        return Products(self, h, None).line(d, resolve(d, [], []))
+
+    def store(self, line, index):
+        lid = self.ref + "-" + str(index)
+        at = f"2096-06-{22 + index:02}T12:00:00+09:00"
+        line.update(
+            食事日時=at,
+            写真ID=lid,
+            明細ID=lid,
+            明細数=1,
+            理由="公開名の検索試験・日次集計外",
+            修正保護=True,
+        )
+        line["取込情報"] = "WEB TEST" + line["取込情報"]
+        require(self.j.get(lid) != "posting", "creation_unknown")
+        if not self.j.get(lid):
+            require(
+                not self.db.records(equals("明細ID", "rich_text", lid)), "foreign_row"
+            )
+            self.j.set(lid, "posting")
+            created = self.db.insert(line)
+            self.j.set(lid, created["id"])
+        rows = self.db.records(equals("明細ID", "rich_text", lid))
+        require(len(rows) == 1 and rows[0]["id"] == self.j.get(lid), "readback")
+        row = rows[0]
+        require(
+            not row["集計日"]
+            and row["食事日時"].startswith(at[:10])
+            and all(row[k] == v for k, v in line.items() if k != "食事日時")
+            and all(
+                row[k] == line["基準" + k] * line["倍率"] and row["修正" + k] is None
+                for k in KEYS
+            ),
+            "test_mismatch",
+        )
+        return {k: row[k] for k in KEYS}
+
+    def run(self, record, index_query=False, index_text=None):
+        if index_query:
+            return {
+                "query": public_query(terms(self.c, self.d)),
+                "mode": "public-index",
+            }
+        self.index_text = index_text
+        agent = self.ns + "agent-index:" + self.h
+        if index_text is not None or (record and self.j.get(agent, {}).get("fact")):
+            self.event = agent
+            self.index_text = index_text or ""
+        if record:
+            require(self.j.get(self.event, {}).get("fact"), "unverified")
+        line = self.classify(self.d, self.h)
+        ev = self.j.get(self.event, {})
+        result = {k: v for k, v in ev.items() if k not in ("audit", "identity")}
+        result.update(stats=self.stats, charges=self.j.charges())
+        if not record:
+            return result
+        require(
+            line["状態"] == "採用" and line["出典URL"] and "推定" not in line["根拠"],
+            "no_official",
+        )
+
+        self.c["web_search"] = False
+        self.c["catalog_search"] = False
+        first = self.store(line, 1)
+        second = self.classify(
+            dict(self.d, fraction=0.5), digest((self.ref + "-2").encode())
+        )
+        require(
+            self.stats.get("history_hits") == 1
+            and second["出典URL"] == line["出典URL"]
+            and not self.stats.get("web_requests")
+            and not self.stats.get("catalog_searches"),
+            "history_failure",
+        )
+        half = self.store(second, 2)
+        require(all(half[k] == first[k] / 2 for k in KEYS), "half_failure")
+        other = self.classify(
+            dict(self.d, name=self.other), digest((self.ref + "-other").encode())
+        )
+        require(
+            not self.stats.get("history_hits")
+            and other["状態"] == "暫定"
+            and not other["出典URL"],
+            "wrong_product",
+        )
+        result.update(
+            first=first,
+            half=half,
+            history_hits=1,
+            additional_searches=0,
+            other_reused=False,
+        )
+        if not self.j.get(self.ref + "-proof"):
+            self.j.set(self.ref + "-proof", result)
+        return result

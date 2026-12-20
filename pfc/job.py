@@ -86,11 +86,17 @@ def main():
             "compare-context",
             "compare-products",
             "public-search",
+            "web-trial",
             "shadow-result",
             "import-public-page",
         ],
     )
     parser.add_argument("--config", type=Path)
+    parser.add_argument("--test-config", type=Path)
+    parser.add_argument("--product", choices=["sej", "matsuya"])
+    parser.add_argument("--record-test", action="store_true")
+    parser.add_argument("--index-query", action="store_true")
+    parser.add_argument("--index-result", action="store_true")
     parser.add_argument("--apply-test-parent")
     parser.add_argument("--approved-fixture", type=Path)
     parser.add_argument("--truth", type=Path)
@@ -156,6 +162,21 @@ def main():
                 j.db.execute("pragma quick_check").fetchone() == ("ok",),
                 "ledger_invalid",
             )
+            if opts.action == "web-trial":
+                from web_trial import WebTrial
+
+                require(opts.product and opts.test_config, "test_input")
+                test = json.loads(opts.test_config.read_text(encoding="utf-8-sig"))
+                print(
+                    dump(
+                        WebTrial(j, cfg, test, opts.product).run(
+                            opts.record_test,
+                            opts.index_query,
+                            sys.stdin.read(100000) if opts.index_result else None,
+                        )
+                    )
+                )
+                return 0
             if opts.action == "public-search":
                 from public_trial import PublicTrial
 

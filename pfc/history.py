@@ -19,6 +19,7 @@ from domain import (
 )
 from intake import digest, dump
 from products import catalog
+from public_index import lookup
 from store_match import rank
 
 TAG = " / pfc1="
@@ -250,6 +251,20 @@ class Products:
                 hit = None
             if hit and agrees(d, fact, hit):
                 fact = combine(fact, hit)
+        if self.p.c.get("web_search") is True and any(
+            d["label"][k] is None and (not fact or fact["values"][k] is None)
+            for k in KEYS
+        ):
+            try:
+                web_hit = lookup(
+                    self.p, self.h, d, product, lambda result: agrees(d, fact, result)
+                )
+                if web_hit:
+                    fact = combine(fact, web_hit)
+            except Exception as exc:  # noqa: BLE001 - do not lose the photo or previously validated facts
+                self.p.stats["web_skip"] = (
+                    str(exc) if isinstance(exc, Hold) else "web_failed"
+                )
         row = resolve(d, [], [], evidence=fact)
         if fact:
             row["Master"] = fact.get("id")

@@ -127,11 +127,14 @@ def live_scope(cfg):
         "cutover",
         "diary_origin",
     )
+    if cfg.get("web_search") is True:
+        keys += ("web_search", "official_hosts")
     require(all(cfg.get(k) for k in keys), "live_target")
     require(live_source(), "live_source")
-    return digest(
-        dump([cfg[k] for k in keys] + [cfg["pricing"]["model"], live_source()]).encode()
-    )
+    bound = [cfg[k] for k in keys] + [cfg["pricing"]["model"], live_source()]
+    if cfg.get("web_search") is True:
+        bound.append(cfg.get("web_brands", {}))
+    return digest(dump(bound).encode())
 
 
 class Journal:
@@ -356,12 +359,16 @@ class Journal:
             self.db.execute("insert into state values (?,?)", (action, dump(event)))
             return event
 
-    def reserve(self, id, cfg, t):
+    def reserve(self, id, cfg, t, *, web=False):
         # All amounts are integer micro-yen. No automatic re-dispatch after an ambiguous result.
         r = cfg["pricing"]
         live = id.startswith("live:")
+        require(web == (":web:" in id), "cost_scope")
+        if web:
+            require(re.fullmatch(r"(?:trial|live):web:[a-f0-9]{64}", id), "web_id")
+            require(cfg.get("web_search") is True, "web_off")
         if live:
-            self.check_live(id, cfg, t)
+            self.check_live(id.replace(":web:", ":"), cfg, t)
         else:
             require(cfg.get("paid") is True and cfg.get("trial") is True, "disabled")
             if not id.startswith("mock:"):
@@ -385,7 +392,11 @@ class Journal:
         trial_limit = num(cfg["trial_yen"], 30) * 1e6
         month = t.strftime("%Y-%m")
         require((t + timedelta(minutes=3)).month == t.month, "month_boundary")
-        reserve = cost(r, 8192, 2048)
+        reserve = (
+            web_cost(r, WEB_INPUT_LIMIT, WEB_OUTPUT_LIMIT)
+            if web
+            else cost(r, 8192, 2048)
+        )
         with self.db:
             self.db.execute("begin immediate")
             require(not self.get("halt"), "ledger_halt")
@@ -394,9 +405,17 @@ class Journal:
                 and not exists (select 1 from costs where id=substr(k,9)) limit 1""").fetchone(),
                 "ledger_invalid",
             )
-            cached = self.cached(id)
-            if cached is not None:
-                return cached
+            if web:
+                require(
+                    not self.db.execute(
+                        "select 1 from costs where id=?", (id,)
+                    ).fetchone(),
+                    "web_attempted",
+                )
+            else:
+                cached = self.cached(id)
+                if cached is not None:
+                    return cached
             if live or id.startswith("trial:"):
                 h = id.split(":")[-1]
                 other = ("trial:" if live else "live:") + h
@@ -530,6 +549,17 @@ def cost(r, i, o):
         * r["yen_per_usd"]
         * r["margin"]
     )
+
+
+# Hosted search has a 128k context ceiling. Also reserve a separate input allowance.
+WEB_INPUT_LIMIT = 131072 + 8192
+WEB_OUTPUT_LIMIT = 2048
+
+
+def web_cost(r, i, o):
+    fee = num(r["usd_per_thousand_searches"])
+    require(fee >= 10, "web_rates")
+    return cost(r, i, o) + math.ceil(fee * 1000 * r["yen_per_usd"] * r["margin"])
 
 
 def ai(body, *, live=False):
