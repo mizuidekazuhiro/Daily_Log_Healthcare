@@ -93,7 +93,18 @@ class Comparison(TestCase):
         resp["output"][0]["content"][0]["text"] = dump(
             batch(
                 *[
-                    [item(**dish("試作", (100, 2, 0, 5)), visible=None)]
+                    [
+                        item(
+                            **dish("試作", (100, 2, 0, 5)),
+                            visible=None,
+                            identity={
+                                "outline": "unknown",
+                                "surface": "unknown",
+                                "pattern": "unknown",
+                                "view": "unknown",
+                            },
+                        )
+                    ]
                     for _ in range(n)
                 ]
             )
@@ -244,6 +255,210 @@ class Comparison(TestCase):
         self.j.db.commit()
         with self.assertRaisesRegex(Hold, "ledger_invalid"):
             reserve(self.j, self.cfg, ["compare:" + h], self.t)
+        self.assertEqual(self.api.call_count, 1)
+
+    def test_repeat_is_not_an_empty_detection(self):
+        # Legacy flags are sufficient to separate recognition and the serving decision.
+        self.run_batch()
+        h = self.ids[1]
+        notes = self.j.get("group_notes:compare:" + h)
+        notes["flags"][0].update(repeat=True, doubt="quantity")
+        self.j.set("group_notes:compare:" + h, notes)
+        from continuous import assess
+
+        actual = assess(
+            self.j,
+            h,
+            {
+                "when": self.t,
+                "category": "自炊",
+                "reference": [
+                    {"name": "試作", "values": dish()["estimate"], "basis": "estimate"}
+                ],
+            },
+            [],
+            "test",
+        )
+        self.assertEqual(actual["api"], [])
+        self.assertEqual(actual["stats"]["missing"], 1)
+        self.assertEqual(actual["servings"]["held"], 1)
+        self.assertEqual(actual["servings"]["recognized"], 1)
+
+    def serving_case(
+        self,
+        appearance,
+        outline,
+        surface,
+        pattern,
+        view="whole",
+        name="焼きパン",
+        doubt="quantity",
+    ):
+        first = item(
+            **dish(name, unit="個"),
+            visible=None,
+            identity={
+                "outline": "unknown",
+                "surface": "unknown",
+                "pattern": "unknown",
+                "view": "unknown",
+            },
+        )
+        second = dict(
+            first,
+            prior=1,
+            appearance=appearance,
+            identity={
+                "outline": outline,
+                "surface": surface,
+                "pattern": pattern,
+                "view": view,
+            },
+            uncertain=doubt != "none",
+            doubt=doubt,
+        )
+        self.api.return_value.json.return_value["output"][0]["content"][0]["text"] = (
+            dump(batch([first], [second]))
+        )
+        result = self.run_batch()
+        self.assertEqual(result["scored"], 2)
+        self.assertEqual(self.run_batch()["calls"], 0)
+        self.assertEqual(self.api.call_count, 1)
+        row = self.j.get("parallel:comparison:" + self.ids[1])
+        self.assertTrue(row)
+        return row
+
+    def test_separate_whole_servings_uncertain_weight(self):
+        r = self.serving_case("distinct", "different", "different", "unknown")
+        self.assertEqual(len(r["api"]), 1)
+        self.assertTrue(r["review"])
+        self.assertEqual(r["servings"]["distinct"], 1)
+        self.assertEqual(summary(self.j)["servings"]["recognized"], 2)
+
+    def test_repeat_conflict_is_held_not_credited(self):
+        r = self.serving_case(
+            "distinct", "different", "same", "different", name="ハンバーグ"
+        )
+        self.assertFalse(r["api"])
+        self.assertEqual(summary(self.j)["servings"]["held"], 1)
+
+    def test_partial_view_cannot_prove_new_serving(self):
+        r = self.serving_case(
+            "distinct",
+            "different",
+            "different",
+            "unknown",
+            "partial",
+            name="お好み焼き",
+        )
+        self.assertEqual(r["servings"]["held"], 1)
+        self.assertFalse(r["api"])
+
+    def test_possible_pair_not_promoted_by_amount(self):
+        r = self.serving_case(
+            "possible", "unknown", "unknown", "unknown", name="サンドイッチ"
+        )
+        self.assertFalse(r["api"])
+        self.assertEqual(r["servings"]["held"], 1)
+        self.assertEqual(r["stats"]["missing"], 1)
+
+    def test_confirmed_retake_counted_once(self):
+        r = self.serving_case(
+            "same", "same", "same", "unknown", name="焼き餃子", doubt="none"
+        )
+        self.assertFalse(r["api"])
+        self.assertEqual(r["servings"]["duplicates"], 1)
+        self.assertEqual(r["servings"]["held"], 0)
+
+    def test_cached_group_uses_original_inference_version(self):
+        from continuous import build_id
+
+        self.run_batch()
+        original = build_id(self.cfg)
+        key = "parallel:comparison:" + self.ids[1]
+        self.j.db.execute("delete from state where k=?", (key,))
+        self.j.db.commit()
+        self.assertEqual(self.run_batch(version="later")["calls"], 0)
+        self.assertEqual(self.j.get(key)["version"], original)
+        self.j.db.execute(
+            "delete from state where k in (?,?)",
+            (key, "parallel:inference_version:compare:" + self.ids[0]),
+        )
+        self.j.db.commit()
+        self.assertEqual(self.run_batch(version="later")["calls"], 0)
+        self.assertEqual(self.j.get(key)["version"], "legacy-unknown")
+        self.assertEqual(self.api.call_count, 1)
+
+    def test_prior_must_identify_one_matching_serving(self):
+        from meal_batch import parse_response
+
+        first = item(
+            **dish("パン"),
+            visible=None,
+            identity={
+                "outline": "unknown",
+                "surface": "unknown",
+                "pattern": "unknown",
+                "view": "whole",
+            },
+        )
+        drink = dict(first, name="ミルク", unit="杯")
+        extra = dict(
+            first,
+            appearance="distinct",
+            prior=2,
+            identity={
+                "outline": "different",
+                "surface": "different",
+                "pattern": "unknown",
+                "view": "whole",
+            },
+        )
+
+        def flags(*frames):
+            return parse_response(batch(*frames), len(frames), compare_identity=True)[
+                -1
+            ][1]["flags"]
+
+        self.assertTrue(flags([first], [drink], [extra])[0]["repeat"])
+        self.assertTrue(flags([drink], [first, first], [extra])[0]["repeat"])
+        self.assertTrue(flags([first], [drink], [dict(extra, prior=1)])[0]["distinct"])
+        repeated, other = flags([first], [first, drink])
+        self.assertTrue(repeated["repeat"])
+        self.assertFalse(other["repeat"])
+        with self.assertRaisesRegex(Hold, "meal_identity"):
+            flags([dict(first, identity=dict(first["identity"], view="bogus"))])
+
+    def test_group_schema_isolated_from_live_and_trial(self):
+        from meal_batch import BATCH, PROMPT_GROUP, series_body
+        from serving_identity import comparison_body
+
+        before = dump(BATCH)
+        body = comparison_body(self.cfg, [{}, {}])
+        self.assertIn("identity", body["input"][0]["content"][0]["text"])
+        self.assertEqual(body["max_output_tokens"], 4096)
+        self.assertEqual(body["text"]["format"]["name"], "meal_comparison")
+        self.assertEqual(dump(BATCH), before)
+        original = series_body(
+            self.cfg, [{"type": "input_text", "text": PROMPT_GROUP}], 2
+        )
+        self.assertNotIn("identity", dump(original))
+        self.assertEqual(original["text"]["format"]["name"], "meal_series")
+
+    def test_legacy_report_preserves_frozen_scores(self):
+        self.run_batch()
+        key = "parallel:comparison:" + self.ids[1]
+        row = self.j.get(key)
+        row.pop("servings")
+        self.j.set(key, row)
+        note_key = "group_notes:compare:" + self.ids[1]
+        notes = self.j.get(note_key)
+        notes.pop("confirmed_repeats")
+        self.j.set(note_key, notes)
+        report = summary(self.j)
+        self.assertEqual(report["servings"]["legacy_photos"], 1)
+        self.assertEqual(report["servings"]["held"], 1)
+        self.assertEqual(self.j.get(key), row)
         self.assertEqual(self.api.call_count, 1)
 
     def test_quantity_vs_identity(self):

@@ -84,7 +84,7 @@ def same_product(a, b):
     )
 
 
-def parse_response(data, n):
+def parse_response(data, n, *, compare_identity=False):
     require(
         type(data) is dict
         and set(data) == {"photos"}
@@ -106,17 +106,19 @@ def parse_response(data, n):
         )
         photos[photo["index"]] = photo["dishes"]
     out = []
+    expected = set(DETAIL["properties"])
+    if compare_identity:
+        expected.add("identity")
     for ix in range(1, n + 1):
         items = photos[ix]
         dishes = []
         for raw in items:
-            require(
-                type(raw) is dict and set(raw) == set(DETAIL["properties"]), "structure"
-            )
+            require(type(raw) is dict and set(raw) == expected, "structure")
             dishes.append({k: raw[k] for k in FIELDS})
         validate({"dishes": dishes})
         notes = []
         kept = []
+        confirmed = 0
         for d, raw in zip(dishes, items):
             if d["part_of"]:
                 continue
@@ -152,6 +154,18 @@ def parse_response(data, n):
                 "distinct": False,
                 "corrected": False,
             }
+            if compare_identity:
+                from serving_identity import reconcile
+
+                kind, evidence = reconcile(
+                    kind,
+                    raw["identity"],
+                    prior,
+                    unique_prior=len(previous) == 1 and not previous[0][1]["repeat"],
+                    seen_before=kind == "new"
+                    and any(same_product(x, d) for earlier, _ in out for x in earlier),
+                )
+                flag.update(evidence)
             if (
                 kind == "same"
                 and len(previous) == 1
@@ -165,14 +179,13 @@ def parse_response(data, n):
                 )
                 and visible in (None, d["amount"])
             ):
+                confirmed += 1
                 continue
             if kind in ("same", "possible"):
                 flag["repeat"] = True
-            if (
-                kind == "distinct"
-                and previous
-                and doubt == "none"
-                and not d["uncertain"]
+            if kind == "distinct" and (
+                compare_identity
+                or (previous and doubt == "none" and not d["uncertain"])
             ):
                 flag["distinct"] = True
             if doubt != "none":
@@ -185,7 +198,11 @@ def parse_response(data, n):
         out.append(
             (
                 validate({"dishes": kept}),
-                {"flags": notes, "repeat_only": bool(items and not kept)},
+                {
+                    "flags": notes,
+                    "repeat_only": bool(items and not kept),
+                    **({"confirmed_repeats": confirmed} if compare_identity else {}),
+                },
             )
         )
     return out
@@ -325,7 +342,9 @@ def complete_series(j, cfg, ids, body, *, live):
             if v["type"] == "output_text"
         ]
         require(len(texts) == 1, "structure")
-        parsed = parse_response(json.loads(texts[0]), len(ids))
+        parsed = parse_response(
+            json.loads(texts[0]), len(ids), compare_identity=key.startswith("compare:")
+        )
     finally:
         with j.db:
             j.db.execute(

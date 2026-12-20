@@ -27,8 +27,9 @@ from domain import (
 )
 from intake import Journal, cost, digest, dump, now
 from job import exclusive
-from meal_batch import PROMPT_GROUP, complete_series, partitions, series_body
+from meal_batch import complete_series, partitions
 from PIL import Image
+from serving_identity import comparison_body
 
 PREFIX = "compare:"
 VERSION = "new-food-comparison-v1"
@@ -44,7 +45,12 @@ def build_id(cfg):
         + digest(
             b"".join(
                 (root / name).read_bytes()
-                for name in ("meal_batch.py", "continuous.py", "domain.py")
+                for name in (
+                    "meal_batch.py",
+                    "continuous.py",
+                    "domain.py",
+                    "serving_identity.py",
+                )
             )
         )[:10]
     )
@@ -157,6 +163,10 @@ def reserve(j, cfg, ids, t):
         )
         j.db.execute(
             "insert into state values (?,?)", ("attempt:" + key, dump(t.isoformat()))
+        )
+        j.db.execute(
+            "insert into state values (?,?)",
+            ("parallel:inference_version:" + key, dump(build_id(cfg))),
         )
         j.advance_pin()
     j._fresh_reservation = key
@@ -286,10 +296,24 @@ def score(ref, observed):
     }
 
 
+def serving_stats(notes):
+    flags = notes["flags"]
+    # Older responses did not retain an exact count of removed duplicates.
+    return {
+        "recognized": len(flags),
+        "accepted": sum(not f["repeat"] for f in flags),
+        "held": sum(f["repeat"] for f in flags),
+        "distinct": sum(f["distinct"] for f in flags),
+        "duplicates": notes.get("confirmed_repeats", 0),
+        "legacy_photos": int("confirmed_repeats" not in notes),
+    }
+
+
 def assess(j, h, frame, masters, version):
     key = PREFIX + h
     dishes = j.cached(key)
-    flags = j.get("group_notes:" + key)["flags"]
+    notes = j.get("group_notes:" + key)
+    flags = notes["flags"]
     observed = []
     for d, f in zip(dishes, flags, strict=True):
         if f["repeat"]:
@@ -309,12 +333,25 @@ def assess(j, h, frame, masters, version):
         "reference": ref,
         "api": observed,
         "stats": score(ref, observed),
+        "servings": serving_stats(notes),
         "review": any(f["repeat"] or f["doubt"] != "none" for f in flags),
     }
 
 
 def summary(j):
-    rows = [j.get(k) for k in j.keys("parallel:comparison:")]
+    rows = []
+    servings = Counter()
+    for k in j.keys("parallel:comparison:"):
+        row = j.get(k)
+        rows.append(row)
+        if "servings" in row:
+            servings.update(row["servings"])
+        else:
+            notes = j.get("group_notes:compare:" + k.split(":")[-1])
+            if notes is not None:
+                servings.update(serving_stats(notes))
+            else:
+                servings["unknown_photos"] += 1
 
     def metrics(items):
         hit = sum(x["stats"]["match"] for x in items)
@@ -356,6 +393,7 @@ def summary(j):
     basis = Counter(x["basis"] for row in rows for x in row["reference"])
     return {
         "runs": len(runs),
+        "servings": dict(servings),
         "calls": sum(x["calls"] for x in runs),
         "skipped": dict(reasons),
         "review_photos": sum(x["review"] for x in rows),
@@ -373,7 +411,6 @@ def summary(j):
 def compare(j, cfg, ready, blocked, masters, clock=now):
     """Called after checkpoint. No additional reads, inference or paid retries on replay."""
     j.check_pin()
-    version = build_id(cfg)
     frames = []
     fresh = set()
     cached = set()
@@ -393,7 +430,7 @@ def compare(j, cfg, ready, blocked, masters, clock=now):
         try:
             require(os.getenv("PFC_OPENAI_KEY"), "no_key")
             ids = [PREFIX + h for h in group]
-            content = [{"type": "input_text", "text": PROMPT_GROUP}]
+            content = []
             for h in group:
                 content.append(
                     {
@@ -403,7 +440,7 @@ def compare(j, cfg, ready, blocked, masters, clock=now):
                         + base64.b64encode(ready[h]["jpeg"]).decode(),
                     }
                 )
-            body = series_body(cfg, content, len(group))
+            body = comparison_body(cfg, content)
             reserve(j, cfg, ids, clock())
             calls += 1
             complete_series(j, cfg, ids, body, live=False)
@@ -423,6 +460,8 @@ def compare(j, cfg, ready, blocked, masters, clock=now):
         try:
             if j.cached(PREFIX + h) is None:
                 continue
+            owner = j.owner(PREFIX + h)
+            version = j.get("parallel:inference_version:" + owner, "legacy-unknown")
             row = assess(j, h, frame, masters, version)
             j.set("parallel:comparison:" + h, row)
             compared += 1
