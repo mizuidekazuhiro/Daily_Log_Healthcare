@@ -11,3 +11,8 @@ pfc/*.jpg
 pfc/*.heic
 pfc/*.png
 pfc/*.webp
+*.image
+*.series.json
+*.identify.json
+pfc/*.jpeg
+pfc/*.heif

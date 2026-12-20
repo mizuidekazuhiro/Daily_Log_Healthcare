@@ -32,6 +32,7 @@ from intake import (
     now,
     request,
 )
+from meal_batch import plan
 from meal_context import MealContext
 from notion import Notion, equals
 
@@ -91,11 +92,14 @@ class Pipeline:
         self.masters = None
         self.context = None
         self.observed = []
+        self.group_errors = {}
+        self.fresh = set()
+        self.distinct = set()
 
     def key(self, k):
         return self.ns + k
 
-    def classify(self, h, image, meta, shot=None):
+    def exact_master(self, h):
         # A confirmed complete one-serving photo may be registered explicitly.
         # Similarity alone never authorizes reuse.
         if self.masters is None:
@@ -129,17 +133,26 @@ class Pipeline:
                 ]
             except (Hold, KeyError, TypeError):
                 pass
+
+    def classify(self, h, image, meta, shot=None):
+        self.distinct = set()
+        notes = {}
+        exact = self.exact_master(h)
+        if exact:
+            return exact
         if self.api is not None:
             dishes = self.j.infer(h, image, self.c, self.api, self.clock)
         elif self.c["mode"] == "SHADOW":
             dishes = self.j.cached("trial:" + h)
             require(dishes is not None, self.j.get("blocked:" + h) or "awaiting_trial")
+            notes = self.j.get("group_notes:trial:" + h, {})
             self.stats["cache_replays"] += 1
         else:
             key = "live:" + h
             dishes = self.j.cached(key)
             if dishes is None:
                 require(live_requested(self.c), "disabled")
+                require(self.c.get("meal_groups") is not True, "group_not_ready")
                 try:
                     dishes = self.j.infer(
                         key, image, self.c, ai, self.clock, stats=self.stats
@@ -158,12 +171,37 @@ class Pipeline:
                     self.j.set("live_blocked:" + h, "unsettled" if row else code)
                     raise Hold("unsettled" if row else code) from None
             else:
-                self.stats["cache_replays"] += 1
+                if h not in self.fresh:
+                    self.stats["cache_replays"] += 1
+                notes = self.j.get("group_notes:" + key, {})
+        if notes.get("repeat_only"):
+            raise Hold("repeat_plate")
         require(dishes, "non_food")
         self.observed = dishes
         products = Products(self, h, shot)
         lines = classify_dishes(dishes, self.masters, self.c["official_hosts"])
-        return [products.line(d, line) for d, line in zip(dishes, lines)]
+        flags = notes.get("flags", [{} for _ in dishes])
+        require(len(flags) == len(dishes), "structure")
+        self.distinct = {i for i, f in enumerate(flags) if f.get("distinct")}
+        for i, (d, line, f) in enumerate(zip(dishes, lines, flags)):
+            if f.get("repeat"):
+                line.update(状態="保留", 理由="possible_retake")
+                continue
+            lines[i] = products.line(d, line)
+            if f.get("corrected"):
+                lines[i]["分量"] += "（目視個数で補正）"
+                self.stats["quantity_corrections"] = (
+                    self.stats.get("quantity_corrections", 0) + 1
+                )
+            if d["uncertain"] and f.get("doubt"):
+                lines[i]["分量"] += (
+                    "（推定："
+                    + {"name": "料理名", "quantity": "量", "share": "取り分"}.get(
+                        f["doubt"], "その他"
+                    )
+                    + "）"
+                )
+        return lines
 
     def ingest(self, h, meta, raw, stage, why):
         j = self.j
@@ -197,8 +235,9 @@ class Pipeline:
                     old != h and n == names and abs(when.timestamp() - ts) < 180
                     for old, n, ts in candidates
                 ):
-                    for item in frozen:
-                        item.update(状態="保留", 理由="possible_retake")
+                    for i, item in enumerate(frozen):
+                        if i not in self.distinct:
+                            item.update(状態="保留", 理由="possible_retake")
                 j.set(
                     self.key("recent:" + day),
                     candidates + [[h, names, when.timestamp()]],
@@ -215,15 +254,18 @@ class Pipeline:
                     "unsettled",
                     "disabled",
                     "ledger_invalid",
+                    "group_not_ready",
                 ):
                     j.mark(self.key(h), "waiting", code)
                     return
                 frozen = [
                     {
-                        "料理名": "要確認",
+                        "料理名": "同じ皿の再登場"
+                        if code == "repeat_plate"
+                        else "要確認",
                         "理由": code,
                         "状態": "除外"
-                        if code == "non_food"
+                        if code in ("non_food", "repeat_plate")
                         else (
                             "失敗"
                             if code
@@ -526,8 +568,30 @@ class Pipeline:
             "select id,meta,stage,reason from photos where stage!='done' and id like ? order by rowid",
             (self.ns + "%",),
         ).fetchall()
+        self.fresh.clear()
+        self.group_errors.clear()
+        try:
+            plan(self, pending)
+        except Exception as exc:  # noqa: BLE001 - do not submit individually after group failure
+            errors.append(reason(exc))
         for id, meta, stage, why in pending:
             try:
+                h = id.removeprefix(self.ns)
+                if h in self.group_errors:
+                    code = self.group_errors[h]
+                    owner = self.j.get("group_owner:live:" + h)
+                    if owner:
+                        costrow = self.j.db.execute(
+                            "select paid from costs where id=?", (owner,)
+                        ).fetchone()
+                        code = (
+                            "unsettled"
+                            if not costrow or costrow[0] is None
+                            else "invalid_response"
+                        )
+                    if code not in ("invalid_response", "decode", "revision"):
+                        self.j.mark(id, "waiting", code)
+                        continue
                 raw = self.j.db.execute(
                     "select raw from photos where id=?", (id,)
                 ).fetchone()[0]

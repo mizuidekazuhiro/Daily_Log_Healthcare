@@ -142,6 +142,8 @@ def live_scope(cfg):
     require(all(cfg.get(k) for k in keys), "live_target")
     require(live_source(), "live_source")
     bound = [cfg[k] for k in keys] + [cfg["pricing"]["model"], live_source()]
+    if cfg.get("meal_groups") is True:
+        bound.append("meal-groups-v1")
     if cfg.get("web_search") is True:
         bound.append(cfg.get("web_brands", {}))
     return digest(dump(bound).encode())
@@ -277,16 +279,68 @@ class Journal:
             "unsettled": n,
         }
 
+    def owner(self, id):
+        owner = self.get("group_owner:" + id)
+        if owner is not None:
+            members = self.get("group_members:" + owner, [])
+            require(
+                members
+                and members[0] == owner
+                and id in members
+                and self.db.execute(
+                    "select 1 from costs where id=?", (owner,)
+                ).fetchone(),
+                "ledger_invalid",
+            )
+            return owner
+        if id.startswith(("live:", "trial:")) and ":web:" not in id:
+            require(
+                self.get("group_result:" + id) is None
+                and self.get("group_notes:" + id) is None
+                and not self.db.execute(
+                    "select 1 from state where k like 'group_members:%' and instr(v,?)>0",
+                    (id,),
+                ).fetchone(),
+                "ledger_invalid",
+            )
+        return id
+
     def cached(self, id):
         require(self.costs_available, "ledger_invalid")
+        owner = self.owner(id)
         row = self.db.execute(
-            "select paid,result from costs where id=?", (id,)
+            "select paid,result from costs where id=?", (owner,)
         ).fetchone()
         if not row:
+            require(owner == id, "ledger_invalid")
             return None
         require(row[0] is not None, "unsettled")
         require(row[1] is not None, "invalid_response")
-        return validate({"dishes": json.loads(row[1])})
+        result = json.loads(row[1])
+        if owner != id:
+            require(id in self.get("group_members:" + owner, []), "ledger_invalid")
+            result = self.get("group_result:" + id)
+            require(result is not None, "invalid_response")
+        dishes = validate({"dishes": result})
+        if self.get("group_owner:" + id):
+            notes = self.get("group_notes:" + id)
+            require(
+                isinstance(notes, dict)
+                and type(notes.get("repeat_only")) is bool
+                and (not dishes or not notes["repeat_only"])
+                and isinstance(notes.get("flags"), list)
+                and len(notes["flags"]) == len(dishes)
+                and all(
+                    isinstance(f, dict)
+                    and all(
+                        type(f.get(k)) is bool
+                        for k in ("repeat", "corrected", "distinct")
+                    )
+                    for f in notes["flags"]
+                ),
+                "ledger_invalid",
+            )
+        return dishes
 
     def allow_live(self, cfg, t):
         self.check_pin()
@@ -370,10 +424,29 @@ class Journal:
             self.db.execute("insert into state values (?,?)", (action, dump(event)))
             return event
 
-    def reserve(self, id, cfg, t, *, web=False):
+    def reserve(self, id, cfg, t, *, web=False, members=()):
         # All amounts are integer micro-yen. No automatic re-dispatch after an ambiguous result.
         r = cfg["pricing"]
         live = id.startswith("live:")
+        if members:
+            require(
+                (live or id.startswith("trial:"))
+                and not web
+                and cfg.get("meal_groups") is True
+                and 1 <= len(members) <= 9
+                and members[0] == id
+                and len(set(members)) == len(members),
+                "meal_scope",
+            )
+            for member in members:
+                require(
+                    re.fullmatch(
+                        ("live:" if live else "trial:") + "[0-9a-f]{64}", member
+                    ),
+                    "meal_scope",
+                )
+                if live and member != id:
+                    self.check_live(member, cfg, t)
         require(web == (":web:" in id), "cost_scope")
         if web:
             require(re.fullmatch(r"(?:trial|live):web:[a-f0-9]{64}", id), "web_id")
@@ -406,7 +479,7 @@ class Journal:
         reserve = (
             web_cost(r, WEB_INPUT_LIMIT, WEB_OUTPUT_LIMIT)
             if web
-            else cost(r, 8192, 2048)
+            else cost(r, 8192 * (len(members) or 1), 2048 * (len(members) or 1))
         )
         with self.db:
             self.db.execute("begin immediate")
@@ -427,9 +500,34 @@ class Journal:
                 cached = self.cached(id)
                 if cached is not None:
                     return cached
+            if members:
+                for member in members:
+                    h = member.split(":")[-1]
+                    opposite = ("trial:" if live else "live:") + h
+                    self.owner(member)
+                    self.owner(opposite)
+                    require(
+                        not self.get("group_owner:" + member)
+                        and not self.get("group_owner:" + opposite)
+                        and not self.db.execute(
+                            "select 1 from costs where id in (?,?,?)",
+                            (member, opposite, h),
+                        ).fetchone(),
+                        "group_conflict",
+                    )
+                    self.db.execute(
+                        "insert into state values (?,?)",
+                        ("group_owner:" + member, dump(id)),
+                    )
+                self.db.execute(
+                    "insert into state values (?,?)",
+                    ("group_members:" + id, dump(members)),
+                )
             if live or id.startswith("trial:"):
                 h = id.split(":")[-1]
                 other = ("trial:" if live else "live:") + h
+                self.owner(other)
+                require(not self.get("group_owner:" + other), "other_mode")
                 require(
                     not self.db.execute(
                         "select 1 from costs where id=?", (other,)
@@ -538,10 +636,13 @@ class Journal:
                 "insert into state values (?,?)", ("receipt:" + id, dump(receipt))
             )
         web = ":web:" in id
+        size = len(self.get("group_members:" + id, [])) or 1
         errors = []
-        if inputs is None or not 0 < inputs <= (WEB_INPUT_LIMIT if web else 8192):
+        if inputs is None or not 0 < inputs <= (
+            WEB_INPUT_LIMIT if web else 8192 * size
+        ):
             errors.append("inputs")
-        if outputs is None or not 0 <= outputs <= WEB_OUTPUT_LIMIT:
+        if outputs is None or not 0 <= outputs <= WEB_OUTPUT_LIMIT * size:
             errors.append("outputs")
         if calls is None or calls > int(web):
             errors.append("tool_count")

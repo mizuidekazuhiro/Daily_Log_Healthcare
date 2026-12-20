@@ -15,6 +15,8 @@ register_heif_opener()
 JST = timezone(timedelta(hours=9))
 KEYS = ("Kcal", "Protein", "Fat", "Carb")
 UNITS = ("g", "ml", "食", "個", "包装", "杯")
+# Observation-only counters must not change the existing Notion Master select.
+OBSERVATION_UNITS = (*UNITS, "貫")
 MAX = dict(zip(KEYS, (15000, 1000, 1000, 3000)))
 STATES = ("処理中", "採用", "暫定", "保留", "除外", "失敗")
 
@@ -170,7 +172,7 @@ def validate(data):
                 )
         require(
             item["name"].strip()
-            and unit(item["unit"]) in UNITS
+            and unit(item["unit"]) in OBSERVATION_UNITS
             and type(item["uncertain"]) is bool
         )
         for key in ("basis", "amount"):

@@ -1,6 +1,8 @@
 """Optional post-classification notes. Only existing, owned meal lines qualify."""
 
+import re
 from datetime import timedelta
+from pathlib import Path
 
 from context_source import ContextReader
 from domain import JST, KEYS, require, timestamp
@@ -8,6 +10,52 @@ from notion import Notion, equals
 from official import approved_page
 from products import catalog, proposal
 from store_match import coarse_gps, rank
+from web_search import brand_of, local_merchant
+
+
+def chain_hint(d, when, basis, data):
+    """A candidate only: the original observation and all nutrition stay untouched."""
+    if data.get("_unavailable") or data.get("shared"):
+        return
+    match = local_merchant({}, d, (when, basis, None), data)
+    brand = brand_of(match, {}) if match else None
+    if not brand:
+        return
+    if not d.get("brand"):
+        menu = {
+            "回転寿司": r"寿司|すし|鮨|握り|にぎり|軍艦|巻き",
+            "牛丼・定食": r"牛丼|牛めし|牛皿|定食",
+            "ハンバーガー・ピザ": r"バーガー|ピザ",
+            "麺・中華": r"ラーメン|らーめん|つけ麺|うどん|そば|餃子",
+            "カフェ・パン": r"パン|サンド|コーヒー|ラテ",
+            "焼肉・居酒屋": r"焼肉|カルビ|焼き鳥|串焼き",
+            "ファミレス": r"ハンバーグ|ドリア|グラタン|ステーキ|オムライス|パスタ",
+            "コンビニ": r"おにぎり|おむすび|弁当|サンドイッチ|総菜パン",
+        }
+        for line in (
+            Path(__file__)
+            .with_name("chains.tsv")
+            .read_text(encoding="utf8")
+            .splitlines()
+        ):
+            if not line or line.startswith("#"):
+                continue
+            category, _, names = line.split("\t")
+            if (
+                names.split("/")[0] == brand
+                and category in menu
+                and re.search(menu[category], d["name"])
+            ):
+                break
+        else:
+            return
+    return {
+        "merchant": brand,
+        "candidate": brand,
+        "reasons": ["決済", "測位", "写真"],
+        "at_store_hint": True,
+        "note": "購入店候補 " + brand + "（写真・決済・測位が整合）",
+    }
 
 
 def unchanged(row, line):
@@ -181,6 +229,8 @@ class MealContext:
                 if self.location and not data.get("_unavailable")
                 else None,
             )
+            if not hint and self.location:
+                hint = chain_hint(task["dishes"][i], when, task["basis"], data)
             if p.c["mode"] == "SHADOW":
                 result = proposal(
                     task["dishes"][i],

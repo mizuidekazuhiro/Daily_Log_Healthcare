@@ -75,6 +75,10 @@ def main():
             "schema",
             "migrate",
             "trial",
+            "identify-trial",
+            "series-trial",
+            "compare-identification",
+            "compare-series",
             "status",
             "bind-billing",
             "authorize-live",
@@ -232,6 +236,40 @@ def main():
                             ).fetchall(),
                             "halt": bool(j.get("halt")),
                         }
+                    )
+                )
+                return 0
+            if opts.action == "series-trial":
+                from meal_batch import series_trial
+
+                require(not opts.truth and opts.approved_fixture, "fixture_only")
+                print(dump(series_trial(j, cfg, opts.approved_fixture, now)))
+                return 0
+            if opts.action == "identify-trial":
+                from identify import identify
+
+                require(not opts.truth and opts.approved_fixture, "fixture_only")
+                print(dump(identify(j, cfg, opts.approved_fixture)))
+                return 0
+            if opts.action in ("compare-identification", "compare-series"):
+                from identify import compare_saved
+
+                require(
+                    cfg["environment"] == "test"
+                    and cfg["mode"] in ("OFF", "SHADOW")
+                    and cfg["trial"] is True
+                    and cfg["paid"] is False
+                    and opts.truth
+                    and not opts.approved_fixture,
+                    "offline_only",
+                )
+                print(
+                    dump(
+                        compare_saved(
+                            j,
+                            json.loads(opts.truth.read_text(encoding="utf-8-sig")),
+                            series=opts.action == "compare-series",
+                        )
                     )
                 )
                 return 0

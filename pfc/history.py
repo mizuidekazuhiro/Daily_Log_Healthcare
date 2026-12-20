@@ -80,7 +80,7 @@ def previous(row, product, hosts, today):
     values = dict.fromkeys(KEYS)
     for k in KEYS:
         src = sources[k]
-        if src not in LIFETIME or not fresh(src, dates[k], today):
+        if not fresh(src, dates[k], today):
             continue
         if src == "公式" and not source_ok(url, dates[k], hosts):
             continue
@@ -286,7 +286,7 @@ class Products:
                 and master["根拠"] == "本人"
                 and compatible(d, {"values": master, "basis": master["基準量"]})
             ):
-                return baseline
+                return remember(baseline, product, num(master["基準量"], positive=True))
             fact = self.find(d, product, today)
             conflict = fact and not compatible(d, fact)
             if not generation and any(v is not None for v in d["label"].values()):
@@ -391,7 +391,7 @@ class Products:
                 and fact["values"][k] is not None
                 and fact["sources"][k] == "公式"
             ]
-            row["確認日"] = min(official or valid)
+            row["確認日"] = min((v for v in (official or valid) if v), default=None)
             return remember(row, product, fact["basis"], dates)
         if any(v is not None for v in d["label"].values()):
             row["確認日"] = today.isoformat()

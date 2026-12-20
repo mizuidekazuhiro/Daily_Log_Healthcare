@@ -385,5 +385,14 @@ class History(unittest.TestCase):
         own = self.line(product(version="123"), "a2")
         self.assertIn("Kcal=本人", own["根拠"])
         self.assertEqual(own["基準Kcal"], 550)
+        self.save(dict(own, 倍率=0.1, 修正Kcal=0, 修正保護=True))
+        saved, self.p.masters = self.p.masters, []
+        self.t += timedelta(days=400)
+        replay = self.line(product(version="123", fraction=0.5), "next")
+        self.assertEqual(total([replay])["Kcal"], 275)
+        self.assertIn("Kcal=本人", replay["根拠"])
+        self.assertNotIn("Kcal=本人", self.line(product(version="124"))["根拠"])
+        self.p.masters = saved
+        self.j.set(self.p.key, None)
         self.p.masters[0].update(根拠="公式", 出典URL=INDEX[MCD])
         self.assertEqual(self.line(product(version="123"), "a3")["状態"], "暫定")

@@ -150,10 +150,13 @@ def replay(j, ref, masters, hosts, *, legacy=False):
     dishes = j.cached(key)
     require(dishes is not None, "no_saved_response")
     result = evaluate(dishes, masters, hosts, ref)
-    paid = j.db.execute("select paid from costs where id=?", (key,)).fetchone()[0]
+    owner = j.owner(key)
+    paid = j.db.execute("select paid from costs where id=?", (owner,)).fetchone()[0]
     result.update(
         origin="unverified_legacy" if legacy else "trial",
-        usage_estimate_microyen=paid,
+        usage_estimate_microyen=paid if owner == key else 0,
+        series_shared_cost=owner != key,
+        observation_flags=j.get("group_notes:" + key, {}),
         ledger=j.charges(),
         resends=j.get("trial_replays:" + h, 0),
     )

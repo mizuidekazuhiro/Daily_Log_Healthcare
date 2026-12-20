@@ -2,6 +2,7 @@
   "mode": "OFF",
   "paid": false,
   "live_ai": false,
+  "meal_groups": false,
   "trial": true,
   "monthly_yen": 500,
   "trial_yen": 30,
@@ -32,6 +33,7 @@
   "web_search": false,
   "web_brands": {},
   "official_hosts": [
+    "toriton-kita1.jp",
     "c-united.co.jp",
     "donq.co.jp",
     "gogocurry.com",
