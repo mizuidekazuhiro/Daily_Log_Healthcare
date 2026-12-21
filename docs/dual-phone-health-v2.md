@@ -1,0 +1,10 @@
+# Dual-phone daily health v2
+- POST /api/health/daily/v2, Bearer authentication unchanged; old /api/health/daily remains unchanged.
+- device_id: company or personal; date: YYYY-MM-DD; collected_at optional ISO timestamp; <metric>_measured_at optional ISO timestamp for latest.
+- Existing Health condition schema: Company Health Snapshot / Personal Health Snapshot (rich text); additional 16 numeric columns matching METRICS. Do not delete or modify existing properties.
+- Maximum across phone daily aggregates (not sum); company priority for Watch-associated measures; latest actual sample timestamp when both available, otherwise receipt/collection fallback; preserve legacy meal records and missing fields.
+- Unknown-unit readings remain in device snapshot and appear in pending_unit_fields. Verified legacy weight/PFC/step contract; for energy and distance only enable unit_profile=verified_si_4 after confirming J/m totals against Health app. Other fields can send explicit <metric>_unit matching METRICS. Do not assume input units from magnitude.
+- Each device can run alone. Stagger scheduled sends by 15 minutes to minimize Notion create race. Duplicate date rows return conflict and are not altered. Two simultaneous creates cannot be made fully atomic by Notion API; no additional database/lock was introduced. Snapshot merge refetches and retries concurrent changes. On conflict retry after the other sync.
+- Deploy using existing authorized Wrangler setup only after schema verification and CI success. No new paid resources. Start with preview, compare to Health app, then configure endpoint/auth locally. Never upload credentials to signing providers.
+- Existing sleep/AutoSleep route remains authoritative. Older client data cannot clear nonempty snapshot entries. V2 does not alter existing sleep properties. New daily health columns are in Health condition; Diary aggregation/report expansion is independent.
+- Current shortcut reads previous calendar day. For delayed Watch synchronization run a date-targeted backfill; the endpoint supports past dates. Automated seven-day retry is a follow-up, not enabled in this release.
