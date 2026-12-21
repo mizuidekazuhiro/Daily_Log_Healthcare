@@ -7,6 +7,7 @@ import { handleLegacyRoute } from "./legacy";
 import { handleAppUsageSessionPost } from "./handlers/app_usage_session_post";
 import { handleAppUsageAggregatePost } from "./handlers/app_usage_aggregate_post";
 import { handleVoiceDiaryNotePost } from "./handlers/voice_diary_note_post";
+import { handleHealthDualPost } from "./handlers/health_dual_post";
 
 export const routeRequest = async (request: Request, env: Env): Promise<Response> => {
   const { pathname } = new URL(request.url);
@@ -39,6 +40,12 @@ export const routeRequest = async (request: Request, env: Env): Promise<Response
     if (request.method !== "POST") return jsonResponse(405, { ok: false, error: "Method Not Allowed" });
     if (!requireBearerAuth(request, env)) return jsonResponse(401, { ok: false, error: "Unauthorized" });
     return handleVoiceDiaryNotePost(request, env);
+  }
+
+  if (pathname === "/api/health/daily/v2") {
+    if (request.method !== "POST") return jsonResponse(405, { ok: false, error: "Method Not Allowed" });
+    if (!requireBearerAuth(request, env)) return jsonResponse(401, { ok: false, error: "Unauthorized" });
+    return handleHealthDualPost(request, env);
   }
 
   const legacy = await handleLegacyRoute(request, env as any);
