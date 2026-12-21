@@ -70,6 +70,8 @@ export function parsePhoneInput(raw:unknown, now=new Date().toISOString()):Snaps
     if(!unit&&["weight","protein","fat","carb","kcal","steps"].includes(key))unit=METRICS[key].unit;
     if(!unit&&profile==="verified_si_4"&&["active_energy","resting_energy"].includes(key))unit="J";
     if(!unit&&profile==="verified_si_4"&&key==="walking_running_distance")unit="m";
+    // Confirmed on the signed dual-phone shortcut: statistics output is kcal/km.
+    if(!unit&&profile==="verified_display_4"&&["active_energy","resting_energy","walking_running_distance"].includes(key))unit=METRICS[key].unit;
     entries[key]={raw:n,unit,value:canonicalValue(key,n,unit),at:iso(times[key]??p[key+"_measured_at"]),received_at:collected};
   }
   if(!Object.keys(entries).length)throw new Error("no measurements");

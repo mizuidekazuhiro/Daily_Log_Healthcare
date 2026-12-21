@@ -49,3 +49,23 @@ test('personal alone creates one page, company later updates, legacy values pres
  assert.equal(rows.length,1);assert.equal(props.Steps.number,8000);assert.equal(props.Protein.number,110);assert.equal(props['Sleep Duration Min'].number,234);
  assert.ok(props['Company Health Snapshot']);assert.ok(props['Personal Health Snapshot']);
 });
+
+test('signed dual shortcut display units are not converted a second time; missing collection timestamp falls back',()=>{
+ const p=input('personal',{steps:"8583",active_energy:"273.354",resting_energy:"1852.768",walking_running_distance:"5.72339000003412",unit_profile:"verified_display_4",collected_at:"",weight:"",protein:"",fat:"",kcal:""});
+ const result=mergeSnapshots(null,p,{Protein:{number:110},Kcal:{number:2180}});
+ assert.deepEqual(result.properties,{Steps:{number:8583},"Active Energy Kcal":{number:273.354},"Resting Energy Kcal":{number:1852.768},"Walking Running Distance Km":{number:5.72339}});
+ assert.deepEqual(result.pending,[]);
+ assert.equal(p.entries.steps.received_at,"2026-12-21T01:00:00.000Z");
+ const c=input('company',{steps:8000,active_energy:1200000,resting_energy:7000000,walking_running_distance:6500,unit_profile:"verified_si_4"});
+ const merged=mergeSnapshots(c,p,{}).properties;
+ assert.equal(merged.Steps.number,8583);
+ assert.equal(merged["Active Energy Kcal"].number,286.806883);
+ assert.equal(merged["Resting Energy Kcal"].number,1852.768);
+ assert.equal(merged["Walking Running Distance Km"].number,6.5);
+});
+test('display unit profile does not assume unrelated metrics or override explicit units',()=>{
+ const p=input('personal',{unit_profile:"verified_display_4",active_energy:4184,units:{active_energy:"J"},hrv:42,exercise_minutes:40});
+ assert.equal(p.entries.active_energy.value,1);
+ assert.equal(p.entries.hrv.value,null);
+ assert.equal(p.entries.exercise_minutes.value,null);
+});
