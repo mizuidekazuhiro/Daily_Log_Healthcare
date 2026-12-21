@@ -128,6 +128,7 @@ class Bridge(unittest.TestCase):
             self.assertEqual(
                 set(api.call_args.args[2]["properties"]), set(m.KEYS) | {"Date", "Name"}
             )
+            self.assertEqual(api.call_args.args[2]["properties"]["Name"]["title"][0]["text"]["content"], f"Daily Log | {DAY}")
             r.health(DAY, "h", HALF)
             self.assertEqual(set(api.call_args.args[2]["properties"]), set(m.KEYS))
             r.clear_owned("d", m.prefix(FULL) + "— kg")

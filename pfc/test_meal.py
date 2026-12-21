@@ -209,6 +209,20 @@ class Fake:
 
 
 class Test(unittest.TestCase):
+    def test_health_title_on_create_only(self):
+        from unittest.mock import Mock
+        target = Notion.__new__(Notion)
+        target.c = {"health": "00000000-0000-0000-0000-000000000001"}
+        target.call = Mock()
+        day = "2026-12-20"
+        vals = dict.fromkeys(KEYS, 1)
+        target.write_health(None, day, vals)
+        props = target.call.call_args.args[1]["properties"]
+        self.assertEqual(props["Name"]["title"][0]["text"]["content"], f"Daily Log | {day}")
+        self.assertEqual(props["Date"]["date"]["start"], day)
+        target.write_health("00000000-0000-0000-0000-000000000002", day, vals)
+        self.assertEqual(set(target.call.call_args.args[1]["properties"]), set(KEYS))
+
     def setUp(self):
         self.tmp = TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)

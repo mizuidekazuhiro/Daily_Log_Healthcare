@@ -375,7 +375,7 @@ class Notion:
                     "properties": {
                         **props,
                         "Date": {"date": {"start": day}},
-                        "Name": {"title": rich(day)},
+                        "Name": {"title": rich(f"Daily Log | {day}")},
                     },
                 },
             )

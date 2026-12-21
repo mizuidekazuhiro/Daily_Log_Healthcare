@@ -155,7 +155,7 @@ class Remote:
         require(vals != EMPTY, "empty_create")
         fields.update(
             {
-                "Name": {"title": [{"text": {"content": day}}]},
+                "Name": {"title": [{"text": {"content": f"Daily Log | {day}"}}]},
                 "Date": {"date": {"start": day}},
             }
         )
