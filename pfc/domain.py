@@ -86,9 +86,13 @@ def prepare(raw, meta, *, local_gps=None):
     require(len(raw) <= 25 * 1024**2, "size")
     with Image.open(BytesIO(raw), formats=("JPEG", "PNG", "WEBP", "HEIF")) as im:
         require(
-            im.width * im.height <= 55_000_000 and getattr(im, "n_frames", 1) == 1,
+            im.width * im.height <= 55_000_000
+            and (getattr(im, "n_frames", 1) == 1 or im.format == "MPO"),
             "image",
         )
+        # MPO stores a primary photograph plus auxiliary/stereo frames.
+        # Only frame zero is used; animated PNG/WebP remains unsupported.
+        im.seek(0)
         exif = im.getexif()
         if local_gps is not None:
             local_gps.update(photo_location(exif))

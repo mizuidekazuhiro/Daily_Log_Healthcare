@@ -128,7 +128,12 @@ class Bridge(unittest.TestCase):
             self.assertEqual(
                 set(api.call_args.args[2]["properties"]), set(m.KEYS) | {"Date", "Name"}
             )
-            self.assertEqual(api.call_args.args[2]["properties"]["Name"]["title"][0]["text"]["content"], f"Daily Log | {DAY}")
+            self.assertEqual(
+                api.call_args.args[2]["properties"]["Name"]["title"][0]["text"][
+                    "content"
+                ],
+                f"Daily Log | {DAY}",
+            )
             r.health(DAY, "h", HALF)
             self.assertEqual(set(api.call_args.args[2]["properties"]), set(m.KEYS))
             r.clear_owned("d", m.prefix(FULL) + "— kg")
@@ -318,3 +323,107 @@ class PrivateLinks(unittest.TestCase):
         self.index[DAY].append(self.url + "more.jpg")
         self.assertEqual(self.send(), {DAY: "linked"})
         self.assertEqual(len(self.links), 32)
+
+    def test_download_failure_continues_and_retries(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        import stage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cache = root / "work"
+            cache.mkdir()
+            lock = root / "run.lock"
+            lock.touch()
+            ids = [str(i) * 64 for i in (1, 2, 3)]
+            inputs = [{"hash": h} for h in ids]
+            payload = json.dumps({"action": "download", "list": inputs})
+            ok = lambda h: {"hash": h, "preview": self.url + "a.jpg"}
+            with (
+                patch.object(stage, "root", root),
+                patch.object(stage, "cache", cache),
+                patch.object(stage, "lock", lock),
+                patch.object(stage.getpass, "getpass", return_value=payload),
+                patch.object(
+                    stage,
+                    "photo",
+                    side_effect=[ok(ids[0]), stage.Hold("changed"), ok(ids[2])],
+                ),
+            ):
+                self.assertEqual(stage.main("io"), {"ok": True})
+                results = stage.main("result")
+                self.assertEqual(
+                    results,
+                    [ok(ids[0]), {"hash": ids[1], "error": "changed"}, ok(ids[2])],
+                )
+                errors = json.loads((root / "intake-errors.json").read_text())
+                self.assertEqual(errors[ids[1]]["reason"], "changed")
+                self.assertNotIn("https", json.dumps(errors))
+                self.assertEqual(
+                    stage.failure_reason(
+                        stage.Hold("private https://invalid.example/?secret=private")
+                    ),
+                    "validation",
+                )
+                self.assertEqual(
+                    stage.failure_reason(ValueError("private")), "image_read"
+                )
+                stage.record_errors([{"hash": ids[1], "error": "changed"}])
+                self.assertEqual(
+                    json.loads((root / "intake-errors.json").read_text())[ids[1]][
+                        "attempts"
+                    ],
+                    2,
+                )
+                stage.record_errors([ok(ids[1])])
+                self.assertEqual(
+                    json.loads((root / "intake-errors.json").read_text()), {}
+                )
+                stage.main("stop")
+                self.assertFalse(lock.exists())
+
+    def test_large_image_and_network_failures_are_isolated(self):
+        import json
+        import tempfile
+        from pathlib import Path
+
+        import stage
+
+        for failure, code in [
+            (stage.Image.DecompressionBombError("private"), "image_size"),
+            (stage.RequestException("https://private.example/secret"), "image_read"),
+        ]:
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cache = root / "work"
+                cache.mkdir()
+                lock = root / "run.lock"
+                lock.touch()
+                inputs = [{"hash": "1" * 64}, {"hash": "2" * 64}]
+                with (
+                    patch.object(stage, "root", root),
+                    patch.object(stage, "cache", cache),
+                    patch.object(stage, "lock", lock),
+                    patch.object(
+                        stage.getpass,
+                        "getpass",
+                        return_value=json.dumps({"action": "download", "list": inputs}),
+                    ),
+                    patch.object(
+                        stage,
+                        "photo",
+                        side_effect=[
+                            failure,
+                            {"hash": "2" * 64, "preview": self.url + "ok.jpg"},
+                        ],
+                    ),
+                ):
+                    stage.main("io")
+                    out = stage.main("result")
+                    self.assertEqual(out[0]["error"], code)
+                    self.assertNotIn("error", out[1])
+                    self.assertNotIn(
+                        "private", (root / "intake-errors.json").read_text()
+                    )

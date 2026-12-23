@@ -82,7 +82,7 @@ async function source(path,after,until){
  }while(p);return found
 }
 async function scan(){
- const state=await local("start");store("pfcActive",true);store("pfcBatch",null);
+ const state=await local("start");store("pfcActive",true);store("pfcBatch",null);store("pfcIntakeFailures",null);
  try{
   await verify();
   const until=Date.parse(state.until),after=Math.max(Date.parse(state.cutover),Date.parse(state.last)-48*3600000);
@@ -91,7 +91,7 @@ async function scan(){
   let list=[];
   for(let y=year(after);y<=year(until);y++)list.push(...await source("/"+y+"_meal",after,until));
   if(year(after)===year(until)&&new Date(until+32400000).getUTCMonth()===0)list.push(...await source("/"+(year(until)-1)+"_meal",after,until));
-  const pending=[], previews={}, seen=new Set(state.done);
+  const pending=[], previews={}, failures=[], seen=new Set(state.done);
   list.sort((a,b)=>a.modified_time.localeCompare(b.modified_time));
   for(let start=0;start<list.length;start+=9){
    const group=list.slice(start,start+9);
@@ -109,12 +109,16 @@ async function scan(){
    guard((await local("io",{action:"download",list:inputs})).ok,"download_stage");
    const result=await local("result");
    guard(result.length===inputs.length&&result.every((r,j)=>r.hash===inputs[j].hash),"batch_mismatch");
-   for(const x of result){guard(!x.error&&x.preview,"photo_unreadable");previews[x.hash]=x.preview;delete x.preview;pending.push(x)}
+   for(const x of result){
+    if(x.error){guard(/^[a-z_]{1,32}$/.test(x.error),"invalid_error");failures.push({hash:x.hash,reason:x.error});continue}
+    guard(x.preview,"photo_unreadable");previews[x.hash]=x.preview;delete x.preview;pending.push(x)
+   }
   }
   pending.sort((a,b)=>a.time.localeCompare(b.time));
   store("pfcPreviews",previews);
+  store("pfcIntakeFailures",failures);
   store("pfcBatch",{until:state.until,photos:pending});
-  text({newPhotos:pending.length,skipped:list.length-pending.length,days:[...new Set(pending.map(x=>x.day))]});
+  text({newPhotos:pending.length,skipped:list.length-pending.length-failures.length,unreadable:failures.length,reasons:failures.map(x=>x.reason),days:[...new Set(pending.map(x=>x.day))]});
   if(pending.length){
     const masters=await query(master,{type:"property",property:"使用中",propertyType:"checkbox",operator:"checkbox_is",value:{type:"exact",value:true}});
     store("pfcCompareMasters",masters.map(m=>Object.fromEntries(["料理名","別名","規格","ブランド","基準量","単位","根拠","調理状態",...keys].map(k=>[k,m[k]]))));
@@ -295,8 +299,9 @@ async function finish(){
   for(const day of days)await reconcile(day,batch.until,todo);
   await prepareLinks(todo);
   await diary(todo,"publish");
-  await local("checkpoint",{until:fail?null:batch.until,hashes});
-  text({received:batch.photos.length,added,failed:fail,updated:!fail});
+  await local("checkpoint",{until:fail||load("pfcIntakeFailures")?.length?null:batch.until,hashes});
+  const unreadable=load("pfcIntakeFailures")||[];
+  text({received:batch.photos.length+unreadable.length,readable:batch.photos.length,added,failed:fail,unreadable:unreadable.length,reasons:unreadable.map(x=>x.reason),updated:!fail&&!unreadable.length});
   guard(!fail,"pending_photos")
  }finally{await stop()}
 }

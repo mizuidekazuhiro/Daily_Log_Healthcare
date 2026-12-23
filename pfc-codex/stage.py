@@ -10,6 +10,9 @@ from datetime import timedelta
 from pathlib import Path
 from urllib.parse import quote, urlsplit
 
+from PIL import Image
+from requests.exceptions import RequestException
+
 root = Path(__file__).resolve().parent
 sys.path.insert(0, str(root / "lib"))
 from domain import JST, Hold, date_for, prepare, require
@@ -103,6 +106,62 @@ def stage_links(days):
     return {"ok": True}
 
 
+ERROR_REASONS = frozenset(
+    {
+        "size",
+        "image",
+        "missing_time",
+        "timezone",
+        "future",
+        "changed",
+        "source",
+        "destination",
+        "path",
+        "preview_length",
+        "transport_unknown",
+        "hash",
+    }
+)
+
+
+def failure_reason(exc):
+    if isinstance(exc, Hold):
+        if re.fullmatch(r"http_[45][0-9]{2}", str(exc)):
+            return "rate_limit" if str(exc) == "http_429" else "http"
+        return str(exc) if str(exc) in ERROR_REASONS else "validation"
+    return {
+        "UnidentifiedImageError": "image_format",
+        "DecompressionBombError": "image_size",
+        "ConnectionError": "connection",
+        "ConnectTimeout": "timeout",
+        "ReadTimeout": "timeout",
+        "Timeout": "timeout",
+        "HTTPError": "http",
+    }.get(type(exc).__name__, "image_read")
+
+
+def record_errors(results):
+    """Store only hashes and fixed reason codes. Never persist URL or exception text."""
+    path = root / "intake-errors.json"
+    errors = json.loads(path.read_text("utf8")) if path.exists() else {}
+    require(isinstance(errors, dict), "error_ledger")
+    for item in results:
+        h = item["hash"]
+        require(re.fullmatch("[a-f0-9]{64}", h), "hash")
+        if item.get("error"):
+            prior = errors.get(h, {})
+            errors[h] = {
+                "reason": item["error"],
+                "at": now().isoformat(),
+                "attempts": prior.get("attempts", 0) + 1,
+            }
+        else:
+            errors.pop(h, None)
+    pending = path.with_suffix(".tmp")
+    pending.write_text(json.dumps(errors, ensure_ascii=True), "utf8")
+    pending.replace(path)
+
+
 def main(action):
     if action == "start":
         if lock.exists() and time.time() - lock.stat().st_mtime > 10800:
@@ -137,8 +196,17 @@ def main(action):
         for x in obj["list"]:
             try:
                 out.append(photo(x))
-            except (Hold, OSError, ValueError, KeyError, TypeError) as e:
-                out.append({"error": type(e).__name__, "hash": x["hash"]})
+            except (
+                Hold,
+                OSError,
+                ValueError,
+                KeyError,
+                TypeError,
+                Image.DecompressionBombError,
+                RequestException,
+            ) as e:
+                out.append({"error": failure_reason(e), "hash": x["hash"]})
+        record_errors(out)
         with result.open("x", encoding="utf8") as f:
             json.dump(out, f, ensure_ascii=True)
         return {"ok": True}
